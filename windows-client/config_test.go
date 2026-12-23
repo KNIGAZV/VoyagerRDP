@@ -8,12 +8,12 @@ import (
 
 func TestSplitHostPort(t *testing.T) {
 	cases := []struct{ in, host, port, clean string }{
-		{"192.168.0.2:3391", "192.168.0.2", "3391", "192.168.0.2:3391"},
-		{"192.168.0.7", "192.168.0.7", "3389", "192.168.0.7"},
+		{"192.168.1.10:3391", "192.168.1.10", "3391", "192.168.1.10:3391"},
+		{"192.168.1.20", "192.168.1.20", "3389", "192.168.1.20"},
 		{"my-host.local:3395", "my-host.local", "3395", "my-host.local:3395"},
 		{"[::1]:3391", "::1", "3391", "[::1]:3391"},
 		{"::1", "::1", "3389", "[::1]:3389"},
-		{"  192.168.0.2:3391  ", "192.168.0.2", "3391", "192.168.0.2:3391"},
+		{"  192.168.1.10:3391  ", "192.168.1.10", "3391", "192.168.1.10:3391"},
 		{"", "", "", ""},
 	}
 	for _, tc := range cases {
@@ -27,15 +27,16 @@ func TestSplitHostPort(t *testing.T) {
 func TestBuildRDP(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Username = "tester"
-	out := buildRDP(cfg, "192.168.0.7:3395")
+	out := buildRDP(cfg, "192.168.1.20:3395")
 	for _, want := range []string{
 		"use multimon:i:1\r\n",
 		"videoplaybackmode:i:1\r\n",
 		"connection type:i:6\r\n",
-		"full address:s:192.168.0.7:3395\r\n",
+		"full address:s:192.168.1.20:3395\r\n",
 		"username:s:tester\r\n",
 		"dynamic resolution:i:1\r\n",
 		"redirectclipboard:i:1\r\n",
+		"audiomode:i:0\r\n",
 		"authentication level:i:0\r\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -47,7 +48,7 @@ func TestBuildRDP(t *testing.T) {
 func TestBuildRDPOptions(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Audio = true
-	out := buildRDP(cfg, "192.168.0.7:3395")
+	out := buildRDP(cfg, "192.168.1.20:3395")
 	for _, want := range []string{"screen mode id:i:2\r\n", "audiomode:i:0\r\n"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in RDP output:\n%s", want, out)
@@ -55,7 +56,7 @@ func TestBuildRDPOptions(t *testing.T) {
 	}
 	cfg.Fullscreen = false
 	cfg.Audio = false
-	out = buildRDP(cfg, "192.168.0.7:3395")
+	out = buildRDP(cfg, "192.168.1.20:3395")
 	for _, want := range []string{"screen mode id:i:1\r\n", "audiomode:i:2\r\n"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in RDP output:\n%s", want, out)

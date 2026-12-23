@@ -31,10 +31,12 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/server/disp.h>
 #include <freerdp/server/rdpei.h>
+#include <freerdp/channels/rdpsnd.h>
 #include <freerdp/server/cliprdr.h>
 
 #include <freerdp/channels/drdynvc.h>
 
+#include "AudioStream.h"
 #include "Clipboard.h"
 #include "Cursor.h"
 #include "InputHandler.h"
@@ -325,6 +327,7 @@ public:
     std::unique_ptr<VideoStream> videoStream;
     std::unique_ptr<Cursor> cursor;
     std::unique_ptr<NetworkDetection> networkDetection;
+    std::unique_ptr<AudioStream> audioStream;
     std::unique_ptr<Clipboard> clipboard;
 
     freerdp_peer *peer = nullptr;
@@ -352,6 +355,7 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
     });
     d->cursor = std::make_unique<Cursor>(this);
     d->networkDetection = std::make_unique<NetworkDetection>(this);
+    d->audioStream = std::make_unique<AudioStream>(this);
     d->clipboard = std::make_unique<Clipboard>(this);
 
     QMetaObject::invokeMethod(this, &RdpConnection::initialize, Qt::QueuedConnection);
@@ -380,6 +384,9 @@ RdpConnection::~RdpConnection()
     if (d->rdpeiContext) {
         rdpei_server_context_free(d->rdpeiContext);
         d->rdpeiContext = nullptr;
+    }
+    if (d->audioStream) {
+        d->audioStream->close();
     }
     if (d->peer) {
         freerdp_peer_free(d->peer);
@@ -446,6 +453,11 @@ KRdp::VideoStream *RdpConnection::videoStream() const
 Cursor *RdpConnection::cursor() const
 {
     return d->cursor.get();
+}
+
+AudioStream *RdpConnection::audioStream() const
+{
+    return d->audioStream.get();
 }
 
 Clipboard *RdpConnection::clipboard() const
@@ -520,8 +532,7 @@ void RdpConnection::initialize()
     // PSEUDO_XSERVER is apparently required for things to work properly.
     freerdp_settings_set_uint32(settings, FreeRDP_OsMinorType, OSMINORTYPE_PSEUDO_XSERVER);
 
-    // TODO: Implement audio support
-    freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, false);
+    freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, AudioStream::isEnabledFromEnv());
 
     freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32);
 
@@ -546,7 +557,7 @@ void RdpConnection::initialize()
     freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, true);
 
     freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, true);
-    freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, true);
+    freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, false);
     freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, false);
     freerdp_settings_set_bool(settings, FreeRDP_NSCodec, false);
     freerdp_settings_set_bool(settings, FreeRDP_FrameMarkerCommandEnabled, true);
@@ -604,6 +615,14 @@ void RdpConnection::run(std::stop_token stopToken)
         }
         if (rdpeiEvent) {
             events[baseCount++] = rdpeiEvent;
+        }
+        HANDLE rdpsndEvent = d->audioStream->eventHandle();
+        if (rdpsndEvent && baseCount < 30) {
+            events[baseCount++] = rdpsndEvent;
+        }
+        HANDLE audioDataEvent = d->audioStream->isActive() ? d->audioStream->dataEventHandle() : nullptr;
+        if (audioDataEvent && audioDataEvent != INVALID_HANDLE_VALUE && baseCount < 30) {
+            events[baseCount++] = audioDataEvent;
         }
         auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + baseCount, 32 - baseCount);
         if (handleCount <= 0) {
@@ -698,6 +717,24 @@ void RdpConnection::run(std::stop_token stopToken)
         if (d->peer->connected && WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, CLIPRDR_SVC_CHANNEL_NAME)) {
             if (!d->clipboard->initialize()) {
                 break;
+            }
+        }
+
+        if (d->peer->connected) {
+            const bool rdpsndJoined = WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, RDPSND_CHANNEL_NAME);
+            const bool drdynvcReady = WTSVirtualChannelManagerIsChannelJoined(context->virtualChannelManager, DRDYNVC_SVC_CHANNEL_NAME)
+                && WTSVirtualChannelManagerGetDrdynvcState(context->virtualChannelManager) == DRDYNVC_STATE_READY;
+            d->audioStream->initialize(rdpsndJoined, drdynvcReady);
+            if (!rdpsndEvent) {
+                rdpsndEvent = d->audioStream->eventHandle();
+            }
+            if (rdpsndEvent && WaitForSingleObject(rdpsndEvent, 0) == (DWORD)WAIT_OBJECT_0) {
+                d->audioStream->handleMessages();
+            }
+            if (d->audioStream->isActive()) {
+                if (HANDLE ade = d->audioStream->dataEventHandle(); ade && ade != INVALID_HANDLE_VALUE && WaitForSingleObject(ade, 0) == (DWORD)WAIT_OBJECT_0) {
+                    d->audioStream->flush();
+                }
             }
         }
 
@@ -803,6 +840,7 @@ bool RdpConnection::onClose()
         rdpei_server_context_free(d->rdpeiContext);
         d->rdpeiContext = nullptr;
     }
+    d->audioStream->close();
     d->clipboard->close();
     d->videoStream->close();
     if (d->socketHandle >= 0) {

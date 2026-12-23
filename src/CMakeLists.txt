@@ -6,6 +6,17 @@ pkg_check_modules(DESKTOP_AV REQUIRED IMPORTED_TARGET libavcodec libavutil libsw
 add_library(KRdp)
 target_link_libraries(KRdp PRIVATE PkgConfig::DESKTOP_AV)
 
+if (BUILD_AUDIO)
+    pkg_check_modules(PIPEWIRE_AUDIO QUIET IMPORTED_TARGET libpipewire-0.3)
+    if (PIPEWIRE_AUDIO_FOUND)
+        target_compile_definitions(KRdp PRIVATE HAVE_PIPEWIRE_AUDIO=1)
+        target_link_libraries(KRdp PRIVATE PkgConfig::PIPEWIRE_AUDIO)
+        message(STATUS "Enhanced KRdp: RDPSND PipeWire audio redirection enabled")
+    else()
+        message(STATUS "Enhanced KRdp: libpipewire-0.3 not found; RDPSND built without PipeWire sink capture")
+    endif()
+endif()
+
 if (BUILD_PLASMA_SESSION)
     if (Qt6_VERSION VERSION_GREATER_EQUAL "6.8.0")
         set(private_code_option  "PRIVATE_CODE")
@@ -21,6 +32,8 @@ endif()
 
 target_sources(KRdp PRIVATE
     AbstractSession.cpp
+    AudioStream.cpp
+    AudioStream.h
     Clipboard.cpp
     Clipboard.h
     RdpConnection.cpp

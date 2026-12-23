@@ -9,7 +9,7 @@ url="https://invent.kde.org/plasma/krdp"
 license=('LGPL-2.1-only' 'LGPL-3.0-only')
 depends=(
   'python' 'openssl' 'libkscreen' 'qt6-tools' 'ffmpeg' 'freerdp'
-  'kpipewire' 'qtkeychain-qt6' 'kstatusnotifieritem' 'kcrash'
+  'kpipewire' 'pipewire' 'qtkeychain-qt6' 'kstatusnotifieritem' 'kcrash'
   'kguiaddons' 'kconfig' 'kcoreaddons' 'ki18n' 'qt6-base' 'qt6-wayland'
 )
 makedepends=('cmake' 'ninja' 'gcc' 'pkgconf' 'extra-cmake-modules' 'kcmutils' 'kdbusaddons' 'qt6-declarative' 'plasma-wayland-protocols')

@@ -28,7 +28,7 @@ func defaultConfig() Config {
 		Username:     "",
 		MultiMonitor: true,
 		Clipboard:    true,
-		Audio:        false,
+		Audio:        true,
 		RememberPass: true,
 		Fullscreen:   true,
 		DynamicRes:   true,

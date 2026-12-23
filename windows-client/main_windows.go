@@ -170,7 +170,7 @@ func detectStrings() uiStrings {
 			connect:    "Подключиться",
 			save:       "Сохранить",
 			saved:      "Настройки сохранены.",
-			errAddr:    "Укажи адрес сервера (например, 192.168.0.2:3391).",
+			errAddr:    "Укажи адрес сервера (например, 192.168.1.10:3391).",
 			errUser:    "Укажи логин.",
 			errMstsc:   "Не найден mstsc.exe в системе.",
 			launching:  "Запуск подключения...",
@@ -192,7 +192,7 @@ func detectStrings() uiStrings {
 		connect:    "Connect",
 		save:       "Save",
 		saved:      "Settings saved.",
-		errAddr:    "Enter server address (e.g. 192.168.0.2:3391).",
+		errAddr:    "Enter server address (e.g. 192.168.1.10:3391).",
 		errUser:    "Enter username.",
 		errMstsc:   "mstsc.exe not found on this system.",
 		launching:  "Launching connection...",
@@ -474,7 +474,7 @@ func enableDPIAwareness() {
 	}
 }
 
-// applyCLIOverrides allows pre-fill via CLI: EnhancedKRdp.exe --host 192.168.0.7:3395 --user tester
+// applyCLIOverrides allows pre-fill via CLI: EnhancedKRdp.exe --host 192.168.1.20:3395 --user tester
 func applyCLIOverrides(args []string) {
 	for i := 0; i < len(args); i++ {
 		switch {

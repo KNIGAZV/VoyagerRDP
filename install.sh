@@ -634,8 +634,8 @@ install_deps_debian() {
       fi
       apt-get -o Acquire::Retries=2 update
       apt-get -y --no-install-recommends build-dep krdp
-      apt-get -y --no-install-recommends install ninja-build g++ cmake pkg-config libavcodec-dev libavutil-dev libswscale-dev ffmpeg python3 openssl libkscreen-bin qt6-tools-dev-tools || \
-      apt-get -y --no-install-recommends install ninja-build g++ cmake pkg-config libavcodec-dev libavutil-dev libswscale-dev ffmpeg python3 openssl
+      apt-get -y --no-install-recommends install ninja-build g++ cmake pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev ffmpeg python3 openssl libkscreen-bin qt6-tools-dev-tools || \
+      apt-get -y --no-install-recommends install ninja-build g++ cmake pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev ffmpeg python3 openssl
     '
   fi
 }
@@ -952,6 +952,9 @@ authentication level:i:2
 prompt for credentials:i:1
 desktopwidth:i:1920
 desktopheight:i:1080
+audiomode:i:0
+audiocapturemode:i:0
+redirectclipboard:i:1
 RDP_EOF
 chmod 644 "$RDP_FILE"
 if [[ -d "$HOME/Desktop" ]]; then

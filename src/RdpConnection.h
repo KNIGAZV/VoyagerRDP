@@ -23,6 +23,7 @@ class Server;
 class VideoStream;
 class Cursor;
 class NetworkDetection;
+class AudioStream;
 class Clipboard;
 
 /**
@@ -100,6 +101,7 @@ public:
      */
     Cursor *cursor() const;
 
+    AudioStream *audioStream() const;
     Clipboard *clipboard() const;
 
     NetworkDetection *networkDetection() const;
@@ -113,6 +115,7 @@ private:
     friend class Cursor;
     friend class VideoStream;
     friend class NetworkDetection;
+    friend class AudioStream;
     friend class Clipboard;
     friend class PlasmaScreencastV1Session;
     friend void handleDispMonitorLayout(RdpConnection *, const QSize &, uint32_t, uint32_t);
