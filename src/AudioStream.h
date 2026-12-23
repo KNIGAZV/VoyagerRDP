@@ -25,8 +25,9 @@ class RdpConnection;
  *
  * When a client negotiates RDPSND playback (and does not request audio on the
  * remote console), AudioStream creates a temporary virtual PipeWire Audio/Sink
- * and switches the runtime default sink (never the persistent configured sink)
- * so PC audio plays on the remote client instead of local speakers.
+ * and switches the runtime default sink via native PipeWire metadata (never
+ * touching default.configured.audio.sink or spawning helper subprocesses) so
+ * PC audio plays on the remote client instead of local speakers.
  */
 class KRDP_EXPORT AudioStream : public QObject
 {
@@ -57,12 +58,6 @@ public:
      * is signaled.
      */
     void flush();
-
-    /**
-     * Periodic housekeeping called from the session loop to finish guarding
-     * the initial WirePlumber default-sink switch race right after connect.
-     */
-    void tick();
 
     /**
      * Enqueue PCM frames into the ring buffer and signal dataEventHandle()

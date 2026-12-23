@@ -8,10 +8,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unistd.h>
 #include <utility>
@@ -20,10 +22,6 @@
 #include <QByteArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QProcess>
-#include <QProcessEnvironment>
-#include <QRegularExpression>
-#include <QStandardPaths>
 #include <QString>
 
 #include <freerdp/channels/rdpsnd.h>
@@ -33,6 +31,7 @@
 #include <winpr/synch.h>
 
 #ifdef HAVE_PIPEWIRE_AUDIO
+#include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/pod/builder.h>
@@ -128,136 +127,41 @@ int scoreClientPcmFormat(const AUDIO_FORMAT &fmt)
     return (fmt.nChannels == 2 ? 200 : 100) + static_cast<int>(fmt.nSamplesPerSec / 1000);
 }
 
-QString runProcessStdout(const QString &program, const QStringList &args, int timeoutMs = 1500)
+#ifdef HAVE_PIPEWIRE_AUDIO
+QString parseJsonNodeName(const char *rawValue)
 {
-    const QString exe = QStandardPaths::findExecutable(program);
-    if (exe.isEmpty()) {
+    if (!rawValue || rawValue[0] == 0) {
         return {};
     }
-    QProcess proc;
-    auto env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
-    proc.setProcessEnvironment(env);
-    proc.start(exe, args);
-    if (!proc.waitForStarted(timeoutMs)) {
+    const auto doc = QJsonDocument::fromJson(QByteArray(rawValue));
+    if (!doc.isObject()) {
         return {};
     }
-    if (!proc.waitForFinished(timeoutMs)) {
-        proc.kill();
-        proc.waitForFinished(300);
-        return {};
-    }
-    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        return {};
-    }
-    return QString::fromUtf8(proc.readAllStandardOutput());
+    return doc.object().value(QStringLiteral("name")).toString().trimmed();
 }
 
-QString readDefaultAudioSinkName()
+QByteArray encodeJsonNodeName(const QString &name)
 {
-    const QString out = runProcessStdout(QStringLiteral("pw-metadata"),
-                                         {QStringLiteral("-n"), QStringLiteral("default"), QStringLiteral("0"), QStringLiteral("default.audio.sink")});
-    static const QRegularExpression valueRe(QStringLiteral("value:'([^']+)'"));
-    const auto match = valueRe.match(out);
-    if (match.hasMatch()) {
-        const auto doc = QJsonDocument::fromJson(match.captured(1).toUtf8());
-        if (doc.isObject()) {
-            const QString name = doc.object().value(QStringLiteral("name")).toString().trimmed();
-            if (!name.isEmpty()) {
-                return name;
-            }
-        }
-    }
-    const QString pactlOut = runProcessStdout(QStringLiteral("pactl"), {QStringLiteral("get-default-sink")}).trimmed();
-    return pactlOut;
+    return QJsonDocument(QJsonObject{{QStringLiteral("name"), name}}).toJson(QJsonDocument::Compact);
 }
 
-bool setDefaultAudioSinkName(const QString &name)
+bool isFilterChainNode(const struct spa_dict *props)
 {
-    if (name.isEmpty()) {
+    if (!props) {
         return false;
     }
-    const QString exe = QStandardPaths::findExecutable(QStringLiteral("pw-metadata"));
-    if (exe.isEmpty()) {
-        return false;
+    if (const char *lg = spa_dict_lookup(props, PW_KEY_NODE_LINK_GROUP); lg && lg[0] != 0) {
+        return true;
     }
-    const QString json = QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("name"), name}}).toJson(QJsonDocument::Compact));
-    QProcess proc;
-    proc.start(exe, {QStringLiteral("-n"), QStringLiteral("default"), QStringLiteral("0"), QStringLiteral("default.audio.sink"), json});
-    if (!proc.waitForFinished(1500)) {
-        proc.kill();
-        proc.waitForFinished(300);
-        return false;
+    if (const char *grp = spa_dict_lookup(props, PW_KEY_NODE_GROUP); grp && std::strncmp(grp, "filter-chain", 12) == 0) {
+        return true;
     }
-    return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+    if (const char *smart = spa_dict_lookup(props, "filter.smart"); smart && std::strcmp(smart, "true") == 0) {
+        return true;
+    }
+    return false;
 }
-
-struct SinkInputInfo {
-    QString id;
-    QString sinkIndex;
-    bool skip = false;
-};
-
-std::vector<SinkInputInfo> listMovableSinkInputs(const QString &ourSinkName)
-{
-    std::vector<SinkInputInfo> result;
-    const QString out = runProcessStdout(QStringLiteral("pactl"), {QStringLiteral("list"), QStringLiteral("sink-inputs")});
-    if (out.isEmpty()) {
-        return result;
-    }
-
-    SinkInputInfo current;
-    bool inBlock = false;
-    auto flushCurrent = [&]() {
-        if (inBlock && !current.id.isEmpty() && !current.skip) {
-            result.push_back(current);
-        }
-        current = {};
-        inBlock = false;
-    };
-
-    const QStringList lines = out.split(QLatin1Char('\n'));
-    for (const QString &rawLine : lines) {
-        const QString line = rawLine.trimmed();
-        if (line.startsWith(QStringLiteral("Sink Input #"))) {
-            flushCurrent();
-            inBlock = true;
-            current.id = line.mid(QStringLiteral("Sink Input #").size()).trimmed();
-            continue;
-        }
-        if (!inBlock) {
-            continue;
-        }
-        if (line.startsWith(QStringLiteral("Sink: "))) {
-            current.sinkIndex = line.mid(6).trimmed();
-        } else if (line.startsWith(QStringLiteral("node.link-group = ")) || line.startsWith(QStringLiteral("node.group = \"filter-chain"))) {
-            // Skip PipeWire filter-chain loopbacks (e.g. mono speaker filter)
-            current.skip = true;
-        } else if (line.startsWith(QStringLiteral("node.name = "))) {
-            if (line.contains(ourSinkName) || line.contains(QStringLiteral("krdp_audio_sink"))) {
-                current.skip = true;
-            }
-        }
-    }
-    flushCurrent();
-    return result;
-}
-
-bool moveSinkInput(const QString &inputId, const QString &sinkName)
-{
-    const QString exe = QStandardPaths::findExecutable(QStringLiteral("pactl"));
-    if (exe.isEmpty() || inputId.isEmpty() || sinkName.isEmpty()) {
-        return false;
-    }
-    QProcess proc;
-    proc.start(exe, {QStringLiteral("move-sink-input"), inputId, sinkName});
-    if (!proc.waitForFinished(1500)) {
-        proc.kill();
-        proc.waitForFinished(300);
-        return false;
-    }
-    return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
-}
+#endif
 
 } // namespace
 
@@ -276,6 +180,7 @@ public:
         };
         latencyMs = envIntClamped("KRDP_AUDIO_LATENCY_MS", 40, 10, 200);
         silenceTailMs = envIntClamped("KRDP_AUDIO_SILENCE_MS", 250, 50, 5000);
+        // WinPR implements manual-reset events reliably (auto-reset logs an error).
         dataEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         if (!dataEvent || dataEvent == INVALID_HANDLE_VALUE) {
             qCWarning(KRDP) << "RDPSND failed to create manual-reset dataEvent";
@@ -385,6 +290,266 @@ public:
     }
 
 #ifdef HAVE_PIPEWIRE_AUDIO
+    struct SavedTargetMeta {
+        bool hadValue = false;
+        std::string type;
+        std::string value;
+    };
+
+    static void onPwCoreDone(void *userdata, uint32_t id, int seq)
+    {
+        auto *self = static_cast<Private *>(userdata);
+        if (!self || id != PW_ID_CORE) {
+            return;
+        }
+        if (seq == self->pendingSyncSeq) {
+            self->doneSyncSeq = seq;
+            pw_thread_loop_signal(self->pwLoop, false);
+        }
+    }
+
+    // Must be called while pwLoop is locked.
+    void syncCoreLocked(int timeoutSec = 1)
+    {
+        if (!pwCore || !pwLoop) {
+            return;
+        }
+        pendingSyncSeq = pw_core_sync(pwCore, PW_ID_CORE, pendingSyncSeq);
+        const int64_t deadline = nowMs() + timeoutSec * 1000;
+        while (doneSyncSeq != pendingSyncSeq && nowMs() < deadline) {
+            pw_thread_loop_timed_wait(pwLoop, 1);
+        }
+    }
+
+    // Must be called while pwLoop is locked.
+    void applyDefaultSinkLocked(const char *reason)
+    {
+        if (!redirectEnabled || closing.load(std::memory_order_acquire) || !defaultMetadata || ourSinkId == SPA_ID_INVALID) {
+            return;
+        }
+        const QByteArray json = encodeJsonNodeName(sinkName);
+        if (pw_metadata_set_property(defaultMetadata, PW_ID_CORE, "default.audio.sink", "Spa:String:JSON", json.constData()) >= 0) {
+            switchedDefaultSink = true;
+            currentDefaultSink = sinkName;
+            if (!loggedRedirect) {
+                loggedRedirect = true;
+                qCInfo(KRDP) << "Audio redirected via PipeWire metadata:" << previousDefaultSink << "->" << sinkName << "(" << reason << ")";
+            } else {
+                qCInfo(KRDP) << "Audio redirect re-applied via PipeWire metadata:" << sinkName << "(" << reason << ")";
+            }
+        } else {
+            qCWarning(KRDP) << "pw_metadata_set_property(default.audio.sink) failed for" << sinkName;
+        }
+    }
+
+    // Must be called while pwLoop is locked.
+    void moveStreamLocked(uint32_t streamId)
+    {
+        if (!redirectEnabled || closing.load(std::memory_order_acquire) || !defaultMetadata || ourSinkSerial == 0) {
+            return;
+        }
+        if (movedStreamTargets.find(streamId) != movedStreamTargets.end()) {
+            return;
+        }
+        SavedTargetMeta prev{};
+        if (auto it = streamTargetMeta.find(streamId); it != streamTargetMeta.end()) {
+            prev = it->second;
+        }
+        const std::string serialStr = std::to_string(ourSinkSerial);
+        if (pw_metadata_set_property(defaultMetadata, streamId, "target.object", "Spa:Id", serialStr.c_str()) >= 0) {
+            movedStreamTargets.emplace(streamId, std::move(prev));
+            qCInfo(KRDP) << "Moved audio stream node" << streamId << "to" << sinkName << "(serial=" << ourSinkSerial << ")";
+        }
+    }
+
+    // Must be called while pwLoop is locked.
+    void applyInitialRedirectLocked()
+    {
+        if (!redirectEnabled || initialRedirectDone || !defaultMetadata || ourSinkId == SPA_ID_INVALID) {
+            return;
+        }
+        if (previousDefaultSink.isEmpty() && !configuredDefaultSink.isEmpty() && !configuredDefaultSink.startsWith(QStringLiteral("krdp_audio_sink"))) {
+            previousDefaultSink = configuredDefaultSink;
+        }
+        if (previousDefaultSource.isEmpty() && !configuredDefaultSource.isEmpty() && !configuredDefaultSource.startsWith(QStringLiteral("krdp_audio_sink"))) {
+            previousDefaultSource = configuredDefaultSource;
+        }
+        initialRedirectDone = true;
+        // Event-driven guard window only for WirePlumber startup recomputation right after node creation.
+        redirectGuardUntilMs = nowMs() + 5000;
+        sinkReapplyCount = 0;
+        sourceRestoreCount = 0;
+        applyDefaultSinkLocked("initial");
+        for (const uint32_t streamId : movableStreamIds) {
+            moveStreamLocked(streamId);
+        }
+    }
+
+    // Must be called while pwLoop is locked.
+    void restoreSystemAudioLocked()
+    {
+        if (!defaultMetadata) {
+            return;
+        }
+        if (switchedDefaultSink && !previousDefaultSink.isEmpty() && (currentDefaultSink == sinkName || currentDefaultSink.isEmpty())) {
+            const QByteArray json = encodeJsonNodeName(previousDefaultSink);
+            pw_metadata_set_property(defaultMetadata, PW_ID_CORE, "default.audio.sink", "Spa:String:JSON", json.constData());
+            qCInfo(KRDP) << "Audio restored via PipeWire metadata: default.audio.sink ->" << previousDefaultSink;
+        }
+        if (restoredSourceToOriginal && !previousDefaultSource.isEmpty() && (currentDefaultSource == sinkName || currentDefaultSource.isEmpty())) {
+            const QByteArray json = encodeJsonNodeName(previousDefaultSource);
+            pw_metadata_set_property(defaultMetadata, PW_ID_CORE, "default.audio.source", "Spa:String:JSON", json.constData());
+            qCInfo(KRDP) << "Audio source restored via PipeWire metadata: default.audio.source ->" << previousDefaultSource;
+        }
+        for (const auto &[streamId, saved] : movedStreamTargets) {
+            if (saved.hadValue) {
+                pw_metadata_set_property(defaultMetadata, streamId, "target.object", saved.type.c_str(), saved.value.c_str());
+            } else {
+                pw_metadata_set_property(defaultMetadata, streamId, "target.object", nullptr, nullptr);
+            }
+        }
+        if (switchedDefaultSink || restoredSourceToOriginal || !movedStreamTargets.empty()) {
+            syncCoreLocked(1);
+        }
+        switchedDefaultSink = false;
+        restoredSourceToOriginal = false;
+        movedStreamTargets.clear();
+        initialRedirectDone = false;
+    }
+
+    static int onPwMetadataProperty(void *userdata, uint32_t subject, const char *key, const char *type, const char *value)
+    {
+        auto *self = static_cast<Private *>(userdata);
+        if (!self || !key) {
+            return 0;
+        }
+        const bool isClosing = self->closing.load(std::memory_order_acquire);
+
+        if (subject == PW_ID_CORE) {
+            if (std::strcmp(key, "default.configured.audio.sink") == 0) {
+                const QString name = parseJsonNodeName(value);
+                if (!name.isEmpty()) {
+                    self->configuredDefaultSink = name;
+                    if (self->previousDefaultSink.isEmpty() && !name.startsWith(QStringLiteral("krdp_audio_sink"))) {
+                        self->previousDefaultSink = name;
+                    }
+                }
+            } else if (std::strcmp(key, "default.configured.audio.source") == 0) {
+                const QString name = parseJsonNodeName(value);
+                if (!name.isEmpty()) {
+                    self->configuredDefaultSource = name;
+                    if (self->previousDefaultSource.isEmpty() && !name.startsWith(QStringLiteral("krdp_audio_sink"))) {
+                        self->previousDefaultSource = name;
+                    }
+                }
+            } else if (std::strcmp(key, "default.audio.sink") == 0) {
+                const QString name = parseJsonNodeName(value);
+                self->currentDefaultSink = name;
+                if (self->previousDefaultSink.isEmpty() && !name.isEmpty() && !name.startsWith(QStringLiteral("krdp_audio_sink"))) {
+                    self->previousDefaultSink = name;
+                }
+                if (!isClosing && self->initialRedirectDone && self->redirectEnabled && !name.isEmpty() && name != self->sinkName) {
+                    if (nowMs() <= self->redirectGuardUntilMs && self->sinkReapplyCount < 5) {
+                        ++self->sinkReapplyCount;
+                        self->applyDefaultSinkLocked("wireplumber-race");
+                    }
+                }
+            } else if (std::strcmp(key, "default.audio.source") == 0) {
+                const QString name = parseJsonNodeName(value);
+                self->currentDefaultSource = name;
+                if (self->previousDefaultSource.isEmpty() && !name.isEmpty() && !name.startsWith(QStringLiteral("krdp_audio_sink"))) {
+                    self->previousDefaultSource = name;
+                }
+                // Prevent WirePlumber from switching the default mic to our virtual sink monitor.
+                if (!isClosing && self->redirectEnabled && self->switchedDefaultSink && name == self->sinkName && !self->previousDefaultSource.isEmpty()
+                    && self->sourceRestoreCount < 5) {
+                    ++self->sourceRestoreCount;
+                    const QByteArray json = encodeJsonNodeName(self->previousDefaultSource);
+                    pw_metadata_set_property(self->defaultMetadata, PW_ID_CORE, "default.audio.source", "Spa:String:JSON", json.constData());
+                    self->restoredSourceToOriginal = true;
+                    qCInfo(KRDP) << "Kept default.audio.source on" << self->previousDefaultSource << "instead of virtual sink monitor";
+                }
+            }
+        } else if (std::strcmp(key, "target.object") == 0) {
+            if (value && value[0] != 0) {
+                self->streamTargetMeta[subject] = SavedTargetMeta{true, type ? std::string(type) : std::string(), std::string(value)};
+            } else {
+                self->streamTargetMeta.erase(subject);
+            }
+        }
+        return 0;
+    }
+
+    static void onPwRegistryGlobal(void *userdata, uint32_t id, uint32_t permissions, const char *type, uint32_t version, const struct spa_dict *props)
+    {
+        (void)permissions;
+        (void)version;
+        auto *self = static_cast<Private *>(userdata);
+        if (!self || !type || !props || self->closing.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        if (std::strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0 && !self->defaultMetadata) {
+            const char *metaName = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+            if (metaName && std::strcmp(metaName, "default") == 0) {
+                static const struct pw_metadata_events metadataEvents = []() {
+                    struct pw_metadata_events ev{};
+                    ev.version = PW_VERSION_METADATA_EVENTS;
+                    ev.property = &Private::onPwMetadataProperty;
+                    return ev;
+                }();
+                self->defaultMetadataId = id;
+                self->defaultMetadata = static_cast<struct pw_metadata *>(pw_registry_bind(self->pwRegistry, id, type, PW_VERSION_METADATA, 0));
+                if (self->defaultMetadata) {
+                    pw_metadata_add_listener(self->defaultMetadata, &self->defaultMetadataListener, &metadataEvents, self);
+                }
+            }
+            return;
+        }
+
+        if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+            const char *nodeName = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+            const char *mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+            if (nodeName && self->sinkName == QString::fromUtf8(nodeName)) {
+                self->ourSinkId = id;
+                if (const char *serialStr = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL)) {
+                    self->ourSinkSerial = std::strtoull(serialStr, nullptr, 10);
+                }
+                qCDebug(KRDP) << "PipeWire registry resolved virtual sink id=" << self->ourSinkId << "serial=" << self->ourSinkSerial;
+                return;
+            }
+            if (mediaClass && std::strcmp(mediaClass, "Stream/Output/Audio") == 0 && !isFilterChainNode(props)) {
+                if (nodeName && (QString::fromUtf8(nodeName).startsWith(QStringLiteral("krdp_audio_sink")))) {
+                    return;
+                }
+                if (std::find(self->movableStreamIds.begin(), self->movableStreamIds.end(), id) == self->movableStreamIds.end()) {
+                    self->movableStreamIds.push_back(id);
+                }
+            }
+        }
+    }
+
+    static void onPwRegistryGlobalRemove(void *userdata, uint32_t id)
+    {
+        auto *self = static_cast<Private *>(userdata);
+        if (!self) {
+            return;
+        }
+        if (id == self->defaultMetadataId && self->defaultMetadata) {
+            spa_hook_remove(&self->defaultMetadataListener);
+            pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(self->defaultMetadata));
+            self->defaultMetadata = nullptr;
+            self->defaultMetadataId = SPA_ID_INVALID;
+        }
+        if (id == self->ourSinkId) {
+            self->ourSinkId = SPA_ID_INVALID;
+            self->ourSinkSerial = 0;
+        }
+        self->movableStreamIds.erase(std::remove(self->movableStreamIds.begin(), self->movableStreamIds.end(), id), self->movableStreamIds.end());
+        self->movedStreamTargets.erase(id);
+        self->streamTargetMeta.erase(id);
+    }
+
     static void onPwStreamStateChanged(void *userdata, enum pw_stream_state oldState, enum pw_stream_state newState, const char *error)
     {
         auto *self = static_cast<Private *>(userdata);
@@ -434,6 +599,8 @@ public:
             pw_init(nullptr, nullptr);
         });
 
+        redirectEnabled = envTruthy("KRDP_AUDIO_REDIRECT_DEFAULT", true);
+
         const QByteArray overrideName = qgetenv("KRDP_AUDIO_SINK_NAME").trimmed();
         if (!overrideName.isEmpty()) {
             sinkName = QString::fromUtf8(overrideName);
@@ -469,6 +636,26 @@ public:
             return false;
         }
 
+        static const struct pw_core_events coreEvents = []() {
+            struct pw_core_events ev{};
+            ev.version = PW_VERSION_CORE_EVENTS;
+            ev.done = &Private::onPwCoreDone;
+            return ev;
+        }();
+        pw_core_add_listener(pwCore, &pwCoreListener, &coreEvents, this);
+
+        static const struct pw_registry_events registryEvents = []() {
+            struct pw_registry_events ev{};
+            ev.version = PW_VERSION_REGISTRY_EVENTS;
+            ev.global = &Private::onPwRegistryGlobal;
+            ev.global_remove = &Private::onPwRegistryGlobalRemove;
+            return ev;
+        }();
+        pwRegistry = pw_core_get_registry(pwCore, PW_VERSION_REGISTRY, 0);
+        if (pwRegistry) {
+            pw_registry_add_listener(pwRegistry, &pwRegistryListener, &registryEvents, this);
+        }
+
         struct pw_properties *props = pw_properties_new(
             PW_KEY_MEDIA_TYPE, "Audio",
             PW_KEY_MEDIA_CLASS, "Audio/Sink",
@@ -478,7 +665,6 @@ public:
             PW_KEY_NODE_PAUSE_ON_IDLE, "false",
             PW_KEY_NODE_PASSIVE, "false",
             PW_KEY_OBJECT_LINGER, "false",
-            PW_KEY_PRIORITY_SESSION, "2000",
             PW_KEY_NODE_LATENCY, latencyProp.constData(),
             nullptr);
 
@@ -529,43 +715,53 @@ public:
             return false;
         }
 
-        const int64_t deadlineMs = nowMs() + 500;
-        while (nowMs() < deadlineMs) {
-            const auto st = static_cast<pw_stream_state>(pwState.load(std::memory_order_acquire));
-            if (st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING || st == PW_STREAM_STATE_ERROR) {
-                break;
-            }
-            pw_thread_loop_timed_wait(pwLoop, 1);
-        }
-        const auto finalState = static_cast<pw_stream_state>(pwState.load(std::memory_order_acquire));
-        pw_thread_loop_unlock(pwLoop);
+        // First roundtrip discovers existing metadata + active streams + binds "default" metadata.
+        syncCoreLocked(1);
+        // Second roundtrip delivers all metadata properties (default sink/source/targets) and our new node ID/serial.
+        syncCoreLocked(1);
 
+        const auto finalState = static_cast<pw_stream_state>(pwState.load(std::memory_order_acquire));
         if (finalState == PW_STREAM_STATE_ERROR) {
+            pw_thread_loop_unlock(pwLoop);
             qCWarning(KRDP) << "PipeWire virtual sink entered error state";
             stopPipeWireCapture();
             return false;
         }
 
         qCInfo(KRDP) << "PipeWire virtual audio sink created:" << sinkName
-                     << srcFormat.nSamplesPerSec << "Hz" << srcFormat.nChannels << "ch";
+                     << srcFormat.nSamplesPerSec << "Hz" << srcFormat.nChannels << "ch"
+                     << "(id=" << ourSinkId << "serial=" << ourSinkSerial << ")";
 
-        if (envTruthy("KRDP_AUDIO_REDIRECT_DEFAULT", true)) {
-            redirectSystemAudio();
+        if (redirectEnabled) {
+            applyInitialRedirectLocked();
         }
+        pw_thread_loop_unlock(pwLoop);
         return true;
     }
 
     void stopPipeWireCapture()
     {
-        restoreSystemAudio();
         if (pwLoop) {
             pw_thread_loop_lock(pwLoop);
+            restoreSystemAudioLocked();
+            if (defaultMetadata) {
+                spa_hook_remove(&defaultMetadataListener);
+                pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(defaultMetadata));
+                defaultMetadata = nullptr;
+                defaultMetadataId = SPA_ID_INVALID;
+            }
+            if (pwRegistry) {
+                spa_hook_remove(&pwRegistryListener);
+                pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(pwRegistry));
+                pwRegistry = nullptr;
+            }
             if (pwStream) {
                 spa_hook_remove(&pwStreamListener);
                 pw_stream_destroy(pwStream);
                 pwStream = nullptr;
             }
             if (pwCore) {
+                spa_hook_remove(&pwCoreListener);
                 pw_core_disconnect(pwCore);
                 pwCore = nullptr;
             }
@@ -589,102 +785,6 @@ public:
     }
     void stopPipeWireCapture() {}
 #endif
-
-    bool waitForSinkVisible(int timeoutMs) const
-    {
-        const int64_t deadline = nowMs() + timeoutMs;
-        while (nowMs() < deadline) {
-            const QString sinks = runProcessStdout(QStringLiteral("pactl"), {QStringLiteral("list"), QStringLiteral("short"), QStringLiteral("sinks")}, 800);
-            if (sinks.contains(sinkName)) {
-                return true;
-            }
-            usleep(50 * 1000);
-        }
-        return false;
-    }
-
-    void moveActiveStreamsToOurSink()
-    {
-        const auto inputs = listMovableSinkInputs(sinkName);
-        for (const auto &in : inputs) {
-            if (moveSinkInput(in.id, sinkName)) {
-                if (std::find(movedSinkInputIds.begin(), movedSinkInputIds.end(), in.id) == movedSinkInputIds.end()) {
-                    movedSinkInputIds.push_back(in.id);
-                }
-                qCInfo(KRDP) << "Moved audio stream sink-input" << in.id << "to" << sinkName;
-            }
-        }
-    }
-
-    void redirectSystemAudio()
-    {
-        const QString prev = readDefaultAudioSinkName();
-        if (!prev.isEmpty() && !prev.startsWith(QStringLiteral("krdp_audio_sink"))) {
-            previousDefaultSink = prev;
-        }
-        if (!waitForSinkVisible(800)) {
-            qCWarning(KRDP) << "PipeWire sink" << sinkName << "not yet visible in pactl; attempting redirect anyway";
-        }
-        if (setDefaultAudioSinkName(sinkName)) {
-            switchedDefaultSink = true;
-            const QString actual = readDefaultAudioSinkName();
-            if (actual == sinkName) {
-                qCInfo(KRDP) << "Audio redirected: default sink" << previousDefaultSink << "->" << sinkName;
-            } else {
-                qCWarning(KRDP) << "Audio redirect requested" << sinkName << "but WirePlumber currently reports" << actual << "(will retry)";
-            }
-        } else {
-            qCWarning(KRDP) << "Could not switch runtime default.audio.sink to" << sinkName;
-        }
-        redirectGuardUntilMs = nowMs() + 5000;
-        nextRedirectCheckMs = nowMs() + 400;
-        movedSinkInputIds.clear();
-        moveActiveStreamsToOurSink();
-    }
-
-    void checkRedirectGuard()
-    {
-        if (!switchedDefaultSink || !active.load(std::memory_order_acquire) || closing.load(std::memory_order_acquire)) {
-            return;
-        }
-        if (redirectGuardUntilMs == 0) {
-            return;
-        }
-        const int64_t now = nowMs();
-        if (now > redirectGuardUntilMs) {
-            redirectGuardUntilMs = 0;
-            return;
-        }
-        if (now < nextRedirectCheckMs) {
-            return;
-        }
-        nextRedirectCheckMs = now + 500;
-        const QString cur = readDefaultAudioSinkName();
-        if (!cur.isEmpty() && cur != sinkName) {
-            if (setDefaultAudioSinkName(sinkName)) {
-                qCInfo(KRDP) << "Audio redirect re-applied after WirePlumber race:" << cur << "->" << sinkName;
-            }
-        }
-        moveActiveStreamsToOurSink();
-    }
-
-    void restoreSystemAudio()
-    {
-        if (switchedDefaultSink && !previousDefaultSink.isEmpty()) {
-            const QString cur = readDefaultAudioSinkName();
-            if (cur == sinkName || cur.isEmpty()) {
-                if (setDefaultAudioSinkName(previousDefaultSink)) {
-                    qCInfo(KRDP) << "Audio restored: default sink ->" << previousDefaultSink;
-                }
-            }
-            for (const QString &inputId : movedSinkInputIds) {
-                moveSinkInput(inputId, previousDefaultSink);
-            }
-        }
-        switchedDefaultSink = false;
-        movedSinkInputIds.clear();
-        previousDefaultSink.clear();
-    }
 
     void pushPcmBytes(const uint8_t *data, size_t size)
     {
@@ -716,7 +816,6 @@ public:
                 return;
             }
             if (aligned >= cap) {
-                // Keep only the newest chunk-aligned tail.
                 const uint8_t *tail = data + (aligned - cap);
                 std::memcpy(ringBuffer.data(), tail, cap);
                 ringRead = 0;
@@ -724,7 +823,6 @@ public:
                 ringUsed = cap;
             } else {
                 if (ringUsed + aligned > cap) {
-                    // Drop oldest bytes to bound latency.
                     size_t drop = ringUsed + aligned - cap;
                     drop = ((drop + align - 1) / align) * align;
                     if (drop > ringUsed) {
@@ -823,24 +921,51 @@ public:
     std::atomic<int64_t> lastNonSilentMs{0};
     std::atomic<uint64_t> bytesSent{0};
     std::atomic<uint64_t> confirmedBlocks{0};
+    std::atomic<bool> loggedFirstSend{false};
     std::vector<uint8_t> sendScratch;
     int64_t lastWarnMs = 0;
 
     QString sinkName;
-    QString previousDefaultSink;
-    bool switchedDefaultSink = false;
-    int64_t redirectGuardUntilMs = 0;
-    int64_t nextRedirectCheckMs = 0;
-    std::atomic<bool> loggedFirstSend{false};
-    std::vector<QString> movedSinkInputIds;
+    bool redirectEnabled = true;
 
 #ifdef HAVE_PIPEWIRE_AUDIO
     struct pw_thread_loop *pwLoop = nullptr;
     struct pw_context *pwContext = nullptr;
     struct pw_core *pwCore = nullptr;
+    struct pw_registry *pwRegistry = nullptr;
+    struct pw_metadata *defaultMetadata = nullptr;
     struct pw_stream *pwStream = nullptr;
+    struct spa_hook pwCoreListener{};
+    struct spa_hook pwRegistryListener{};
+    struct spa_hook defaultMetadataListener{};
     struct spa_hook pwStreamListener{};
+
     std::atomic<int> pwState{0};
+    int pendingSyncSeq = 0;
+    int doneSyncSeq = -1;
+
+    uint32_t defaultMetadataId = SPA_ID_INVALID;
+    uint32_t ourSinkId = SPA_ID_INVALID;
+    uint64_t ourSinkSerial = 0;
+
+    QString previousDefaultSink;
+    QString configuredDefaultSink;
+    QString currentDefaultSink;
+    QString previousDefaultSource;
+    QString configuredDefaultSource;
+    QString currentDefaultSource;
+
+    bool initialRedirectDone = false;
+    bool switchedDefaultSink = false;
+    bool restoredSourceToOriginal = false;
+    bool loggedRedirect = false;
+    int64_t redirectGuardUntilMs = 0;
+    int sinkReapplyCount = 0;
+    int sourceRestoreCount = 0;
+
+    std::vector<uint32_t> movableStreamIds;
+    std::map<uint32_t, SavedTargetMeta> streamTargetMeta;
+    std::map<uint32_t, SavedTargetMeta> movedStreamTargets;
 #endif
 };
 
@@ -893,7 +1018,6 @@ bool AudioStream::initialize(bool staticChannelJoined, bool drdynvcReady)
     } else if (staticChannelJoined && !d->attemptedStatic) {
         useDvc = false;
     } else if (!staticChannelJoined && allowDvcFallback && drdynvcReady && !d->attemptedDvc) {
-        // Only try DVC fallback if client did not disable audio playback explicitly.
         if (settings && !freerdp_settings_get_bool(settings, FreeRDP_AudioPlayback)) {
             return true;
         }
@@ -977,11 +1101,6 @@ void AudioStream::flush()
             break;
         }
     }
-}
-
-void AudioStream::tick()
-{
-    d->checkRedirectGuard();
 }
 
 void AudioStream::enqueuePcmFrames(const void *data, size_t nframes)
