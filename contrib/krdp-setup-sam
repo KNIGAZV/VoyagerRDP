@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+"""Create/update a WinPR SAM database for KRdp NLA/CredSSP authentication.
+
+Usage:
+  krdp-setup-sam [username] [output_path]
+
+Defaults:
+  username    = current $USER
+  output_path = ~/.local/share/krdp/sam.db
+
+Adds lowercase, Capitalized and UPPERCASE variants so mobile keyboards that
+auto-capitalize the first letter can still log in.
+Includes a pure-Python RFC 1320 MD4 fallback so it works on OpenSSL 3 systems
+without legacy providers or winpr-hash installed.
+"""
+import getpass, hashlib, os, shutil, struct, subprocess, sys
+from pathlib import Path
+
+def _rotl32(x: int, n: int) -> int:
+    """Rotate a 32-bit integer *x* left by *n* bits."""
+    return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
+
+def _md4(data: bytes) -> bytes:
+    """RFC 1320 MD4 digest (used for Windows NT password hash)."""
+    a, b, c, d = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476
+    bit_len = (len(data) * 8) & 0xFFFFFFFFFFFFFFFF
+    msg = bytearray(data)
+    msg.append(0x80)
+    while len(msg) % 64 != 56:
+        msg.append(0)
+    msg += struct.pack("<Q", bit_len)
+
+    for off in range(0, len(msg), 64):
+        x = struct.unpack("<16I", msg[off:off + 64])
+        aa, bb, cc, dd = a, b, c, d
+
+        # Round 1
+        for i, s in ((0, 3), (1, 7), (2, 11), (3, 19),
+                     (4, 3), (5, 7), (6, 11), (7, 19),
+                     (8, 3), (9, 7), (10, 11), (11, 19),
+                     (12, 3), (13, 7), (14, 11), (15, 19)):
+            a = _rotl32((a + ((b & c) | (~b & d)) + x[i]) & 0xFFFFFFFF, s)
+            a, b, c, d = d, a, b, c
+
+        # Round 2
+        for i, s in ((0, 3), (4, 5), (8, 9), (12, 13),
+                     (1, 3), (5, 5), (9, 9), (13, 13),
+                     (2, 3), (6, 5), (10, 9), (14, 13),
+                     (3, 3), (7, 5), (11, 9), (15, 13)):
+            a = _rotl32((a + ((b & c) | (b & d) | (c & d)) + x[i] + 0x5A827999) & 0xFFFFFFFF, s)
+            a, b, c, d = d, a, b, c
+
+        # Round 3
+        for i, s in ((0, 3), (8, 9), (4, 11), (12, 15),
+                     (2, 3), (10, 9), (6, 11), (14, 15),
+                     (1, 3), (9, 9), (5, 11), (13, 15),
+                     (3, 3), (11, 9), (7, 11), (15, 15)):
+            a = _rotl32((a + (b ^ c ^ d) + x[i] + 0x6ED9EBA1) & 0xFFFFFFFF, s)
+            a, b, c, d = d, a, b, c
+
+        a = (a + aa) & 0xFFFFFFFF
+        b = (b + bb) & 0xFFFFFFFF
+        c = (c + cc) & 0xFFFFFFFF
+        d = (d + dd) & 0xFFFFFFFF
+
+    return struct.pack("<4I", a, b, c, d)
+
+def nt_hash(pw: str) -> str:
+    """Return the Windows NT password hash (uppercase hex) using MD4."""
+    raw = pw.encode("utf-16le")
+    try:
+        return hashlib.new("md4", raw).hexdigest().upper()
+    except ValueError:
+        return _md4(raw).hex().upper()
+
+def _write_private(path: Path, content: str) -> None:
+    """Atomically write *content* to *path* with mode 0600 via a temp file."""
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+def main() -> None:
+    """Create or update the SAM database for the given user."""
+    args = sys.argv[1:]
+    read_stdin = False
+    if "--stdin" in args:
+        read_stdin = True
+        args.remove("--stdin")
+    user = args[0] if len(args) > 0 else os.environ.get("USER", "")
+    if not user:
+        sys.exit("Could not determine username; pass it as the first argument.")
+    out = Path(args[1]) if len(args) > 1 else Path.home() / ".local/share/krdp/sam.db"
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if read_stdin:
+        pw1 = sys.stdin.readline().rstrip("\r\n")
+        if not pw1:
+            sys.exit("Password must not be empty.")
+    else:
+        pw1 = getpass.getpass(f"RDP NLA password for '{user}': ")
+        if not pw1:
+            sys.exit("Password must not be empty.")
+        pw2 = getpass.getpass("Confirm password: ")
+        if pw1 != pw2:
+            sys.exit("Passwords do not match.")
+
+    variants = list(dict.fromkeys([user, user.lower(), user.capitalize(), user.upper()]))
+    winpr_hash = shutil.which("winpr-hash")
+    nt = ""
+    if winpr_hash:
+        r = subprocess.run([winpr_hash, "-p", pw1, "-f", "sam", "-u", user], capture_output=True, text=True)
+        if r.returncode == 0 and ":" in r.stdout:
+            parts = r.stdout.strip().splitlines()[-1].split(":")
+            if len(parts) > 3 and len(parts[3]) == 32:
+                nt = parts[3].upper()
+    if not nt:
+        nt = nt_hash(pw1)
+
+    lines = [f"{u}:::{nt}:::\n" for u in variants]
+    _write_private(out, "".join(lines))
+    print(f"Updated {out} (mode 600) for users: {', '.join(variants)}")
+
+if __name__ == "__main__":
+    main()

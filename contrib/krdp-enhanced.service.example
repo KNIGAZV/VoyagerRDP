@@ -1,0 +1,51 @@
+[Unit]
+Description=Enhanced KRdp Server (KDE Plasma 6 Wayland)
+After=plasma-workspace.target
+
+[Service]
+Type=simple
+ExecStartPre=-%h/.local/bin/krdp-display-mode restore-if-needed
+# Uses the paired krdpserver + libKRdp.so* installed by install.sh
+ExecStart=%h/.local/bin/krdpserver-enhanced --plasma --desktopfile org.kde.krdpserver-enhanced --address 0.0.0.0 --port 3389 --certificate %h/.local/share/krdp/server.crt --certificate-key %h/.local/share/krdp/server.key
+ExecStopPost=-%h/.local/bin/krdp-display-mode restore-if-needed
+
+# Video backend: "nvenc" (NVIDIA hardware VBR) or "software" (x264)
+Environment=KRDP_DESKTOP_VIDEO=nvenc
+
+# Optional NLA/CredSSP authentication via WinPR SAM database (create with contrib/krdp-setup-sam)
+Environment=KRDP_SAM_FILE=%h/.local/share/krdp/sam.db
+
+# Single-screen / mobile virtual monitor mode (Windows-like dynamic resize & rotation via MS-RDPEDISP)
+Environment=KRDP_SINGLE_CLIENT_VIRTUAL=1
+Environment=KRDP_VIRTUAL_EXCLUSIVE=1
+Environment=KRDP_PHONE_TARGET_WIDTH=600
+Environment=KRDP_PHONE_SCALE=1.5
+Environment=KRDP_PHONE_PANEL_LOCATION=left
+Environment=KRDP_PHONE_PANEL_HEIGHT=56
+Environment=KRDP_PHONE_PANEL_ROWS=1
+
+# Lock KDE session when the last remote client disconnects
+Environment=KRDP_LOCK_ON_DISCONNECT=1
+
+# Windows-like local console takeover: wake/lock on physical input, kick RDP on local unlock
+# Requires read access to /dev/input/event* (e.g. add your user to the 'input' group)
+Environment=KRDP_LOCAL_TAKEOVER=1
+
+# Optional comma-separated evdev device name filters for local takeover:
+# If you use a keyboard remapper that grabs physical keyboards (e.g. keyd, kanata):
+#Environment="KRDP_INPUT_ALLOW_VIRTUAL=keyd virtual keyboard,keyd virtual pointer"
+# Ignore virtual/synthetic input devices if needed:
+#Environment="KRDP_INPUT_IGNORE_DEVICES=ydotoold"
+
+# Optional periodic FPS/latency logging
+#Environment=KRDP_STATS=1
+
+Environment=QT_QPA_PLATFORM=wayland
+Environment=QT_LOGGING_RULES=org.kde.krdp*=true
+LimitNOFILE=524288
+MemoryMax=2G
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target

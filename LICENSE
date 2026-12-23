@@ -1,0 +1,14 @@
+Enhanced KRdp is a fork of KDE KRdp 6.6.4.
+
+Unless otherwise stated in an individual file's SPDX header (or companion
+*.license file), Enhanced KRdp is licensed under:
+
+    LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+
+Full license texts are provided in the LICENSES/ directory:
+- LICENSES/LGPL-2.1-only.txt
+- LICENSES/LGPL-3.0-only.txt
+- LICENSES/LicenseRef-KDE-Accepted-LGPL.txt
+
+Other upstream files retain their original SPDX headers and licenses
+(see LICENSES/ and UPSTREAM_README.md.license).

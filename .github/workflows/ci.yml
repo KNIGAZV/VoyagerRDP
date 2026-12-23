@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-sanity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install lint tools
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends shellcheck desktop-file-utils
+
+      - name: Bash syntax check
+        run: bash -n install.sh uninstall.sh packaging/*.sh packaging/krdp-enhanced-setup lab/*.sh
+
+      - name: ShellCheck
+        run: shellcheck -S warning install.sh uninstall.sh packaging/*.sh packaging/krdp-enhanced-setup
+
+      - name: Python syntax check
+        run: |
+          python3 -m py_compile contrib/krdp-setup-sam contrib/krdp-display-mode
+          rm -rf contrib/__pycache__
+
+      - name: Validate desktop entry
+        run: desktop-file-validate "Install Enhanced KRdp.desktop"
+
+      - name: Installer & setup wizard CLI sanity checks
+        run: |
+          ./install.sh --lang en --help >/dev/null
+          ./install.sh --lang ru --help >/dev/null
+          ./uninstall.sh --help >/dev/null
+          ./packaging/krdp-enhanced-setup --lang en --help >/dev/null
+          ./packaging/krdp-enhanced-setup --lang ru --help >/dev/null
+          ! ./install.sh --port 99999 >/dev/null 2>&1
+          ! ./install.sh --video invalid >/dev/null 2>&1
+          ! ./install.sh --port >/dev/null 2>&1
+          ! ./packaging/krdp-enhanced-setup --port 99999 >/dev/null 2>&1
+
+  build-arch:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate PKGBUILD syntax
+        run: bash -n packaging/arch/PKGBUILD

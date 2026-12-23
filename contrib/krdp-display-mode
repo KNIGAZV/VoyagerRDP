@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""
+Safe display & window state manager for Windows-like single-client (phone) RDP mode on KDE Wayland.
+Commands:
+  save-state         Save current enabled physical outputs + open window geometries to /run/user/<uid>/krdp-display-state.json
+  solo [vm_hint]     Disable physical outputs ONLY if a virtual output is confirmed enabled in kscreen-doctor
+  restore            Re-enable physical outputs from saved state (or safe fallback) and restore window geometries
+  restore-if-needed  Restore physical outputs if any saved physical output is currently disabled (failsafe for systemd)
+  status             Print current physical/virtual output summary (read-only)
+"""
+import fcntl, json, os, re, shutil, subprocess, sys, time, uuid
+from pathlib import Path
+
+UID = os.getuid()
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{UID}"))
+STATE_FILE = Path(os.environ.get("KRDP_DISPLAY_STATE_FILE", str(RUNTIME / "krdp-display-state.json")))
+ACTIVE_FLAG = RUNTIME / "krdp-solo.active"
+RESTORE_PENDING = RUNTIME / "krdp-restore.pending"
+LOCK_FILE = RUNTIME / "krdp-display-mode.lock"
+WIN_SCRIPT_SAVE = RUNTIME / "krdp-save-wins.js"
+WIN_SCRIPT_RESTORE = RUNTIME / "krdp-restore-wins.js"
+WIN_SCRIPT_FIT = RUNTIME / "krdp-fit-wins.js"
+
+class _FileLock:
+    """Advisory exclusive lock serialising display-mode mutations."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = open(self.path, "a+")
+        fcntl.flock(self.fd.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.fd.close()
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def is_krdp_virtual(name: str) -> bool:
+    """True for KRDP virtual outputs (their name contains ``krdp``)."""
+    return "krdp" in name.lower()
+
+
+def _find_qdbus() -> str:
+    """Locate a qdbus binary, preferring the Qt 6 variants."""
+    for cand in ("qdbus6", "qdbus-qt6", "qdbus"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return "qdbus6"
+
+
+QDBUS = _find_qdbus()
+
+
+def _detect_wayland_display() -> str:
+    """Return the Wayland socket name, probing the runtime dir when unset."""
+    cur = os.environ.get("WAYLAND_DISPLAY")
+    if cur:
+        return cur
+    candidates = sorted(p.name for p in RUNTIME.glob("wayland-*") if not p.name.endswith(".lock"))
+    return candidates[0] if candidates else "wayland-0"
+
+
+def _env() -> dict[str, str]:
+    """Environment with usable D-Bus, runtime dir, Wayland display and UTF-8 locale."""
+    env = os.environ.copy()
+    if not env.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{UID}/bus"
+    env.setdefault("XDG_RUNTIME_DIR", str(RUNTIME))
+    env.setdefault("WAYLAND_DISPLAY", _detect_wayland_display())
+    if env.get("LANG", "C") in ("", "C", "POSIX"):
+        env["LANG"] = "C.UTF-8"
+    return env
+
+
+def is_physical(name: str) -> bool:
+    """True for real outputs (anything that is not a KRDP virtual output)."""
+    return not is_krdp_virtual(name)
+
+def discover_connected_physical(outs: list[dict]) -> list[dict]:
+    """Build fallback physical output list dynamically from currently connected displays."""
+    return [
+        {
+            "name": o["name"],
+            "mode": o.get("mode", ""),
+            "scale": o.get("scale", ""),
+            "pos": o.get("pos", ""),
+            "priority": o.get("priority", ""),
+            "rotation": o.get("rotation", "none"),
+        }
+        for o in outs
+        if is_physical(o["name"]) and o.get("connected")
+    ]
+
+def parse_kscreen() -> list[dict]:
+    """Parse ``kscreen-doctor -o`` into output dicts (name, enabled, mode, geometry, scale, rotation, dimming)."""
+    r = subprocess.run(["kscreen-doctor", "-o"], env=_env(), capture_output=True, text=True, timeout=8)
+    text = ANSI_RE.sub("", r.stdout)
+    outputs = []
+    cur = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = re.match(r"^Output:\s+\d+\s+(\S+)\s+", line)
+        if m:
+            if cur:
+                outputs.append(cur)
+            cur = {"name": m.group(1), "enabled": False, "connected": False,
+                   "priority": "", "mode": "", "pos": "", "scale": "1", "rotation": "none"}
+            continue
+        if not cur:
+            continue
+        if line == "enabled":
+            cur["enabled"] = True
+        elif line == "connected":
+            cur["connected"] = True
+        elif line.startswith("priority "):
+            cur["priority"] = line.split()[1]
+        elif line.startswith("Modes:"):
+            # Active mode has '*' right after it, e.g. 29:1920x1080@300.00*
+            for tok in line.split():
+                if "*" in tok and ":" in tok and "x" in tok and "@" in tok:
+                    mode_val = tok.split(":", 1)[1].replace("*", "").replace("!", "")
+                    # Trim trailing .00 for kscreen-doctor mode syntax
+                    if mode_val.endswith(".00"):
+                        mode_val = mode_val[:-3]
+                    cur["mode"] = mode_val
+                    break
+        elif line.startswith("Geometry:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                cur["pos"] = parts[1]
+            if len(parts) >= 3 and "x" in parts[2]:
+                try:
+                    w, h = parts[2].split("x", 1)
+                    cur["w"], cur["h"] = int(w), int(h)
+                except ValueError:
+                    pass
+        elif line.startswith("Scale:"):
+            cur["scale"] = line.split()[1]
+        elif line.startswith("Rotation:"):
+            rot_map = {"1": "none", "2": "left", "4": "inverted", "8": "right"}
+            cur["rotation"] = rot_map.get(line.split()[1], "none")
+        elif line.startswith("Brightness control:"):
+            md = re.search(r"and dimming to\s+(\d+)%", line)
+            if md:
+                cur["dimming"] = md.group(1)
+    if cur:
+        outputs.append(cur)
+    return outputs
+
+
+def _plasma_eval(js: str, timeout_s: int = 5) -> str:
+    """Evaluate *js* in plasmashell and return its stdout, or ``""`` on failure."""
+    try:
+        r = subprocess.run(
+            [QDBUS, "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js],
+            env=_env(), capture_output=True, text=True, timeout=timeout_s
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception as exc:
+        print(f"krdp-display-mode: plasmashell evaluateScript failed: {exc}", file=sys.stderr)
+        return ""
+
+def capture_panels() -> list[dict]:
+    """Snapshot panel geometry and icon-task stripe settings."""
+    js = (
+        'var ps = panels(); var o = []; '
+        'for (var i = 0; i < ps.length; i++) { '
+        '  var p = ps[i]; var item = {id: p.id, h: p.height, loc: p.location, tasks: []}; '
+        '  var ws = p.widgets(); '
+        '  for (var j = 0; j < ws.length; j++) { '
+        '    if (ws[j].type === "org.kde.plasma.icontasks") { '
+        '      ws[j].currentConfigGroup = ["General"]; '
+        '      item.tasks.push({idx: j, maxStripes: ws[j].readConfig("maxStripes"), forceStripes: ws[j].readConfig("forceStripes")}); '
+        '    } '
+        '  } '
+        '  o.push(item); '
+        '} '
+        'print(JSON.stringify(o));'
+    )
+    out = _plasma_eval(js)
+    if not out:
+        return []
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError as exc:
+        print(f"krdp-display-mode: could not parse panel snapshot: {exc}", file=sys.stderr)
+        return []
+    return data if isinstance(data, list) else []
+
+def apply_phone_panels(target_loc: str = "left", target_height: int = 56, max_stripes: int = 1) -> None:
+    """Reshape panels for a portrait phone: slim vertical panel, single icon row."""
+    # On portrait phones, a slim vertical panel on the left edge (56px wide, 1269px tall)
+    # fits all pinned icons comfortably at normal size without inflating the Start button or clock,
+    # and stays clear of Android Windows App's top-right floating toolbar.
+    safe_loc = target_loc if target_loc in ("left", "right", "top", "bottom") else "left"
+    force_str = "true" if int(max_stripes) > 1 else "false"
+    js = (
+        f'var tl = "{safe_loc}"; var th = {int(target_height)}; var ms = {int(max_stripes)}; var fs = {force_str}; '
+        'var ps = panels(); '
+        'for (var i = 0; i < ps.length; i++) { '
+        '  var p = ps[i]; '
+        '  if (p.location !== tl) p.location = tl; '
+        '  p.height = th; '
+        '  var ws = p.widgets(); '
+        '  for (var j = 0; j < ws.length; j++) { '
+        '    if (ws[j].type === "org.kde.plasma.icontasks") { '
+        '      ws[j].currentConfigGroup = ["General"]; '
+        '      ws[j].writeConfig("maxStripes", ms); '
+        '      ws[j].writeConfig("forceStripes", fs); '
+        '    } '
+        '  } '
+        '}'
+    )
+    _plasma_eval(js)
+
+def restore_panels(panels: list[dict]) -> None:
+    """Restore panel geometry and icon-task settings from a snapshot."""
+    if not panels:
+        return
+    data_js = json.dumps(panels, ensure_ascii=True)
+    js = (
+        f'var saved = {data_js}; var byId = {{}}; '
+        'for (var i = 0; i < saved.length; i++) byId[String(saved[i].id)] = saved[i]; '
+        'var ps = panels(); '
+        'for (var i = 0; i < ps.length; i++) { '
+        '  var p = ps[i]; var s = byId[String(p.id)]; if (!s) continue; '
+        '  if (s.loc && p.location !== s.loc) p.location = s.loc; '
+        '  if (s.h && s.h > 0) p.height = s.h; '
+        '  var ws = p.widgets(); '
+        '  var tasks = s.tasks || []; '
+        '  for (var t = 0; t < tasks.length; t++) { '
+        '    var w = ws[tasks[t].idx]; '
+        '    if (w && w.type === "org.kde.plasma.icontasks") { '
+        '      w.currentConfigGroup = ["General"]; '
+        '      var ms = tasks[t].maxStripes; '
+        '      w.writeConfig("maxStripes", (ms && Number(ms) > 0) ? Number(ms) : 1); '
+        '      w.writeConfig("forceStripes", String(tasks[t].forceStripes) === "true"); '
+        '    } '
+        '  } '
+        '}'
+    )
+    _plasma_eval(js)
+
+def _run_kwin_script(script_file: Path, script_name: str, js: str, settle_s: float = 0.2) -> bool:
+    """Load, run and unload a KWin scripting snippet.
+
+    Writes *js* to *script_file*, loads it into KWin as *script_name*, runs it and
+    always unloads it afterwards.  *settle_s* is the pause after the script ran so
+    KWin can apply its changes.  Returns ``True`` when KWin accepted and ran it.
+    """
+    script_file.write_text(js, encoding="utf-8")
+    env = _env()
+    ran = False
+    try:
+        subprocess.run([QDBUS, "org.kde.KWin", "/Scripting", "unloadScript", script_name],
+                       env=env, capture_output=True)
+        r = subprocess.run(
+            [QDBUS, "org.kde.KWin", "/Scripting", "loadScript", str(script_file), script_name],
+            env=env, capture_output=True, text=True,
+        )
+        sid = r.stdout.strip()
+        if sid and sid != "-1":
+            subprocess.run([QDBUS, "org.kde.KWin", f"/Scripting/Script{sid}", "run"],
+                           env=env, capture_output=True)
+            if settle_s:
+                time.sleep(settle_s)
+            ran = True
+        else:
+            print(f"krdp-display-mode: KWin did not load script {script_name}", file=sys.stderr)
+    finally:
+        subprocess.run([QDBUS, "org.kde.KWin", "/Scripting", "unloadScript", script_name],
+                       env=env, capture_output=True)
+        try:
+            script_file.unlink()
+        except OSError:
+            pass
+    return ran
+
+
+def capture_windows() -> list[dict]:
+    """Snapshot the geometry/state of normal windows through a transient KWin script."""
+    nonce = uuid.uuid4().hex[:12]
+    tag = f"KRDP_WIN_SNAP_{nonce}="
+    js = r'''
+var wins = workspace.windowList();
+var out = [];
+for (var i = 0; i < wins.length; i++) {
+    var w = wins[i];
+    if (w.normalWindow && !w.specialWindow && !w.skipTaskbar) {
+        out.push({
+            id: w.internalId.toString(),
+            out: w.output ? w.output.name : "",
+            x: Math.round(w.x),
+            y: Math.round(w.y),
+            w: Math.round(w.width),
+            h: Math.round(w.height),
+            min: !!w.minimized,
+            fs: !!w.fullScreen,
+            max: (w.maximizeMode !== undefined) ? w.maximizeMode : 0
+        });
+    }
+}
+print("''' + tag + r'''" + JSON.stringify(out));
+'''
+    env = _env()
+    t0 = time.strftime("%Y-%m-%d %H:%M:%S")
+    snap: list[dict] = []
+    if not _run_kwin_script(WIN_SCRIPT_SAVE, "krdp_save_wins", js, settle_s=0):
+        return snap
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        jr = subprocess.run(["journalctl", "--user", "-u", "plasma-kwin_wayland.service", "--since", t0, "--no-pager"],
+                            env=env, capture_output=True, text=True)
+        for line in reversed(jr.stdout.splitlines()):
+            if tag in line:
+                raw = line.split(tag, 1)[1].strip()
+                try:
+                    snap = json.loads(raw)
+                    break
+                except json.JSONDecodeError as exc:
+                    print(f"krdp-display-mode: ignoring malformed window snapshot: {exc}", file=sys.stderr)
+        if snap:
+            break
+    return snap
+
+def fit_windows() -> None:
+    """Clamp/maximize windows so they fit the usable area of the current output."""
+    js = r"""
+var wins = workspace.windowList();
+for (var i = 0; i < wins.length; i++) {
+    var w = wins[i];
+    if (!w.normalWindow || w.specialWindow || w.skipTaskbar || w.minimized) continue;
+    try {
+        if (w.fullScreen) continue;
+        var area = workspace.clientArea(KWin.MaximizeArea, w);
+        if (area && area.width >= 300 && area.height >= 300) {
+            // On narrow phone screens (< 900 px wide), maximize every visible window AFTER panel strut updates
+            // so nothing overlaps the panel or peeks out past the right edge.
+            if (area.width < 900) {
+                if (w.setMaximize) {
+                    if (w.maximizeMode) w.setMaximize(false, false);
+                    w.setMaximize(true, true);
+                } else {
+                    w.frameGeometry = {
+                        x: Math.round(area.x),
+                        y: Math.round(area.y),
+                        width: Math.round(area.width),
+                        height: Math.round(area.height)
+                    };
+                }
+                continue;
+            }
+            if (w.maximizeMode === 3) continue;
+            var fx = w.frameGeometry.x, fy = w.frameGeometry.y;
+            var fw = w.frameGeometry.width, fh = w.frameGeometry.height;
+            var fits = (fx >= area.x && fy >= area.y &&
+                        fx + fw <= area.x + area.width &&
+                        fy + fh <= area.y + area.height);
+            if (!fits) {
+                if (w.setMaximize && w.maximizeMode) w.setMaximize(false, false);
+                var nw = Math.min(fw, area.width);
+                var nh = Math.min(fh, area.height);
+                var nx = Math.max(area.x, Math.min(fx, area.x + area.width - nw));
+                var ny = Math.max(area.y, Math.min(fy, area.y + area.height - nh));
+                w.frameGeometry = {
+                    x: Math.round(nx),
+                    y: Math.round(ny),
+                    width: Math.round(nw),
+                    height: Math.round(nh)
+                };
+            }
+        }
+    } catch (e) {}
+}
+"""
+    _run_kwin_script(WIN_SCRIPT_FIT, "krdp_fit_wins", js, settle_s=0.2)
+
+def fit_windows_delayed() -> None:
+    """Delayed post-solo fit, switching to the phone panel layout on narrow outputs."""
+    time.sleep(0.45)
+    if not ACTIVE_FLAG.exists():
+        return
+    # Wait briefly for KScreen HiDPI scale to take effect so logical width is accurate
+    phone_mode = False
+    for _ in range(10):
+        if not ACTIVE_FLAG.exists():
+            return
+        outs = parse_kscreen()
+        virtuals = [o for o in outs if is_krdp_virtual(o["name"]) and o["enabled"]]
+        if virtuals:
+            width = virtuals[0].get("w", 0)
+            if width > 0:
+                if width < 900:
+                    phone_mode = True
+                break
+        time.sleep(0.15)
+    if phone_mode:
+        loc = os.environ.get("KRDP_PHONE_PANEL_LOCATION", "left")
+        th = int(os.environ.get("KRDP_PHONE_PANEL_HEIGHT", "56"))
+        ms = int(os.environ.get("KRDP_PHONE_PANEL_ROWS", "1"))
+        apply_phone_panels(target_loc=loc, target_height=th, max_stripes=ms)
+        # Let PlasmaShell relocate the panel and publish the new Wayland strut to KWin
+        time.sleep(0.65)
+        if not ACTIVE_FLAG.exists():
+            return
+        fit_windows()
+        time.sleep(0.55)
+        if ACTIVE_FLAG.exists():
+            fit_windows()
+    else:
+        fit_windows()
+
+def restore_windows(wins: list[dict]) -> None:
+    """Restore saved geometry/maximize/minimized state for matching windows."""
+    if not wins:
+        return
+    data_js = json.dumps(wins, ensure_ascii=True)
+    js = f'''
+var saved = {data_js};
+var byId = {{}};
+for (var i = 0; i < saved.length; i++) byId[saved[i].id] = saved[i];
+var wins = workspace.windowList();
+for (var i = 0; i < wins.length; i++) {{
+    var w = wins[i];
+    var s = byId[w.internalId.toString()];
+    if (!s || !w.normalWindow || w.specialWindow) continue;
+    try {{
+        var savedMax = s.max || 0;
+        if (w.setMaximize && w.maximizeMode) w.setMaximize(false, false);
+        w.frameGeometry = {{x: s.x, y: s.y, width: s.w, height: s.h}};
+        if (w.setMaximize && savedMax) w.setMaximize((savedMax & 1) !== 0, (savedMax & 2) !== 0);
+        if (s.min) w.minimized = true;
+    }} catch (e) {{}}
+}}
+'''
+    _run_kwin_script(WIN_SCRIPT_RESTORE, "krdp_restore_wins", js, settle_s=0.2)
+
+def save_state() -> None:
+    """Persist enabled physical outputs plus window and panel state."""
+    # Do not overwrite saved desktop state if already in solo mode, restoring, or a virtual display is active
+    if ACTIVE_FLAG.exists() or RESTORE_PENDING.exists():
+        print("ALREADY_SOLO_OR_RESTORING_KEEP_STATE")
+        return
+    outs = parse_kscreen()
+    if any((not is_physical(o["name"])) and o["enabled"] for o in outs):
+        if STATE_FILE.exists():
+            print("VIRTUAL_ACTIVE_KEEP_STATE")
+            return
+    phys = [o for o in outs if is_physical(o["name"]) and o["enabled"]]
+    if not phys:
+        print("NO_ENABLED_PHYSICAL_SKIP_SAVE")
+        return
+    wins = capture_windows()
+    panels = capture_panels()
+    data = {"ts": time.time(), "physical": phys, "windows": wins, "panels": panels}
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE_FILE)
+    print(f"SAVED_OK phys={len(phys)} wins={len(wins)}")
+
+def _norm_scale(scale: str) -> str:
+    """Normalise a scale string to KScreen syntax (integer when possible)."""
+    try:
+        val = float(scale)
+    except (TypeError, ValueError) as exc:
+        print(f"krdp-display-mode: invalid scale {scale!r}: {exc}", file=sys.stderr)
+        return "1"
+    if abs(val - round(val)) < 1e-3:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+def apply_virtual_scale(vm_hint: str, scale: str) -> None:
+    """Apply *scale* to the active virtual output and re-fit windows afterwards."""
+    norm = _norm_scale(scale or "1")
+    outs = parse_kscreen()
+    virtuals = [o for o in outs if not is_physical(o["name"]) and o["enabled"]]
+    if vm_hint:
+        matched = [o for o in virtuals if vm_hint in o["name"]]
+        if matched:
+            virtuals = matched
+    if not virtuals:
+        return
+    vname = virtuals[0]["name"]
+    cur_scale = _norm_scale(virtuals[0].get("scale", "1"))
+    if cur_scale != norm:
+        subprocess.run(["kscreen-doctor", f"output.{vname}.scale.{norm}"], env=_env(), capture_output=True, text=True, timeout=6)
+    if ACTIVE_FLAG.exists():
+        subprocess.Popen(
+            [sys.executable, __file__, "_fit-wins-delayed"],
+            env=_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    print(f"SCALE_OK {vname} scale={norm} (was {cur_scale})")
+
+def solo(vm_hint: str = "", scale: str = "") -> None:
+    """Disable physical outputs while a KRDP virtual output is active."""
+    save_state()
+    outs = parse_kscreen()
+    virtuals = [o for o in outs if not is_physical(o["name"]) and o["enabled"]]
+    if vm_hint:
+        matched = [o for o in virtuals if vm_hint in o["name"]]
+        if matched:
+            virtuals = matched
+    if not virtuals:
+        print("REFUSE_SOLO_NO_VIRTUAL_OUTPUT", file=sys.stderr)
+        sys.exit(2)
+    vname = virtuals[0]["name"]
+    norm = _norm_scale(scale or "1")
+    phys_enabled = [o["name"] for o in outs if is_physical(o["name"]) and o["enabled"]]
+    args = ["kscreen-doctor", f"output.{vname}.scale.{norm}"]
+    for name in phys_enabled:
+        args.append(f"output.{name}.disable")
+    if len(args) == 1:
+        ACTIVE_FLAG.write_text(str(time.time()), encoding="utf-8")
+        RESTORE_PENDING.write_text(str(time.time()), encoding="utf-8")
+        print(f"ALREADY_SOLO_OK active_virtual={vname}")
+        return
+    ACTIVE_FLAG.write_text(str(time.time()), encoding="utf-8")
+    RESTORE_PENDING.write_text(str(time.time()), encoding="utf-8")
+    r = subprocess.run(args, env=_env(), capture_output=True, text=True, timeout=8)
+    solo_txt = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0 or "applying config failed" in solo_txt.lower():
+        print(f"SOLO_ERR rc={r.returncode} {solo_txt.strip()}", file=sys.stderr)
+        sys.exit(r.returncode or 2)
+    subprocess.Popen(
+        [sys.executable, __file__, "_fit-wins-delayed"],
+        env=_env(),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    print(f"SOLO_OK disabled={','.join(phys_enabled)} active_virtual={vname} scale={scale or '1'}")
+
+def is_screen_locked() -> bool:
+    """True if the session screen saver reports an active lock."""
+    env = _env()
+    r = subprocess.run([QDBUS, "org.freedesktop.ScreenSaver", "/ScreenSaver", "GetActive"],
+                       env=env, capture_output=True, text=True, timeout=4)
+    return r.returncode == 0 and r.stdout.strip().lower() == "true"
+
+
+def _apply_enable_outputs(entries: list[dict]) -> tuple[list[str], list[str], str]:
+    """Re-enable the given outputs, verify them, and report (names, failed, output text)."""
+    args = ["kscreen-doctor"]
+    restored_names = []
+    for p in entries:
+        name = p["name"]
+        args.append(f"output.{name}.enable")
+        if p.get("mode"):
+            args.append(f"output.{name}.mode.{p['mode']}")
+        if p.get("scale"):
+            args.append(f"output.{name}.scale.{p['scale']}")
+        if p.get("pos"):
+            args.append(f"output.{name}.position.{p['pos']}")
+        if p.get("priority"):
+            args.append(f"output.{name}.priority.{p['priority']}")
+        if p.get("rotation") and p["rotation"] != "none":
+            args.append(f"output.{name}.rotation.{p['rotation']}")
+        dim_val = str(p.get("dimming", "")).strip()
+        if dim_val.isdigit() and 0 <= int(dim_val) <= 100:
+            args.append(f"output.{name}.dimming.{dim_val}")
+        restored_names.append(name)
+    if not restored_names:
+        return [], [], ""
+    r = subprocess.run(args, env=_env(), capture_output=True, text=True, timeout=10)
+    out_txt = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0 or "applying config failed" in out_txt.lower():
+        fb = ["kscreen-doctor"] + [f"output.{n}.enable" for n in restored_names]
+        r2 = subprocess.run(fb, env=_env(), capture_output=True, text=True, timeout=10)
+        out_txt = (r2.stdout or "") + (r2.stderr or "")
+    _, after_outs = wait_physical_enabled(restored_names, timeout_s=3.5)
+    after_by_name = {o["name"]: o for o in (after_outs or parse_kscreen())}
+    failed = [n for n in restored_names if not after_by_name.get(n, {}).get("enabled")]
+    return restored_names, failed, out_txt
+
+def wake_lock() -> None:
+    """Lock the session if needed and re-enable physical outputs."""
+    locked = is_screen_locked()
+    outs = parse_kscreen()
+    phys = []
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            phys = data.get("physical") or []
+        except (OSError, ValueError) as exc:
+            print(f"krdp-display-mode: could not read saved state: {exc}", file=sys.stderr)
+            phys = []
+    if not phys and ACTIVE_FLAG.exists():
+        phys = discover_connected_physical(outs)
+    disabled_phys = []
+    if phys:
+        enabled_now = {o["name"] for o in outs if o["enabled"]}
+        disabled_phys = [p for p in phys if p["name"] not in enabled_now]
+
+    if locked and not disabled_phys:
+        print("WAKE_LOCK_NOOP")
+        return
+
+    if not locked:
+        lock_screen()
+        if disabled_phys:
+            # Give kscreenlocker a moment to raise before powering physical displays back on.
+            time.sleep(0.25)
+
+    if disabled_phys:
+        restored_names, failed, out_txt = _apply_enable_outputs(disabled_phys)
+        if failed:
+            err_msg = out_txt.strip().splitlines()[-1] if out_txt.strip() else "output remained disabled"
+            print(f"WAKE_LOCK_FAILED disabled={','.join(failed)} msg={err_msg}", file=sys.stderr)
+            sys.exit(2)
+        # Keep STATE_FILE / ACTIVE_FLAG / RESTORE_PENDING intact so restore after local unlock
+        # puts every window back onto its original physical monitor coordinates!
+        print(f"WAKE_LOCK_OK locked_before={locked} enabled={','.join(restored_names)}")
+    else:
+        print(f"WAKE_LOCK_OK locked_before={locked} enabled=none")
+
+
+def solo_multi(spec_json: str, exclusive: bool = True, skip_save: bool = False) -> None:
+    """Position & scale multiple KRDP virtual outputs according to client layout, and optionally disable physical outputs."""
+    try:
+        specs = json.loads(spec_json)
+    except Exception as e:
+        print(f"SOLO_MULTI_BAD_JSON {e}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(specs, list) or not specs:
+        print("SOLO_MULTI_EMPTY", file=sys.stderr)
+        sys.exit(2)
+
+    if exclusive and not skip_save:
+        save_state()
+
+    # Wait briefly for KWin to register all requested virtual outputs
+    outs = []
+    matched_specs = []
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        outs = parse_kscreen()
+        virtuals = [o for o in outs if is_krdp_virtual(o["name"]) and o["enabled"]]
+        matched_specs = []
+        used = set()
+        for sp in specs:
+            hint = sp.get("hint", "")
+            found = next((o for o in virtuals if o["name"] not in used and hint and hint in o["name"]), None)
+            if found:
+                used.add(found["name"])
+                matched_specs.append((found["name"], sp))
+        if len(matched_specs) == len(specs):
+            break
+        time.sleep(0.15)
+
+    if len(matched_specs) != len(specs):
+        print(f"REFUSE_SOLO_MULTI_MISSING found={len(matched_specs)} expected={len(specs)}", file=sys.stderr)
+        sys.exit(2)
+
+    # First apply scales and disable physical outputs (if exclusive)
+    args = ["kscreen-doctor"]
+    for vname, sp in matched_specs:
+        norm = _norm_scale(str(sp.get("scale", "1")))
+        args.append(f"output.{vname}.scale.{norm}")
+        if sp.get("priority"):
+            args.append(f"output.{vname}.priority.{sp['priority']}")
+
+    phys_enabled = [o["name"] for o in outs if is_physical(o["name"]) and o["enabled"]] if exclusive else []
+    if exclusive:
+        for name in phys_enabled:
+            args.append(f"output.{name}.disable")
+        ACTIVE_FLAG.write_text(str(time.time()), encoding="utf-8")
+        RESTORE_PENDING.write_text(str(time.time()), encoding="utf-8")
+
+    # Apply initial positions (left-to-right from 0,0)
+    for vname, sp in matched_specs:
+        if sp.get("pos"):
+            args.append(f"output.{vname}.position.{sp['pos']}")
+
+    r = subprocess.run(args, env=_env(), capture_output=True, text=True, timeout=10)
+    sm_txt = (r.stdout or "") + (r.stderr or "")
+    if r.returncode != 0 or "applying config failed" in sm_txt.lower():
+        print(f"SOLO_MULTI_ERR rc={r.returncode} {sm_txt.strip()}", file=sys.stderr)
+        sys.exit(r.returncode or 2)
+
+    # Re-read actual geometries after scaling and snap side-by-side if horizontal row to eliminate 1px gaps/overlaps
+    time.sleep(0.2)
+    # Single kscreen-doctor call to read actual geometries after scaling and eliminate 1px gaps/overlaps
+    outs2 = parse_kscreen()
+    sizes = {o["name"]: (o["w"], o["h"]) for o in outs2 if "w" in o and "h" in o}
+    if all(int(sp.get("row_y", 0)) == 0 for _, sp in matched_specs):
+        row_args = ["kscreen-doctor"]
+        cur_x = 0
+        changed = False
+        by_name = {o["name"]: o for o in outs2}
+        for vname, sp in matched_specs:
+            want_pos = f"{cur_x},0"
+            if by_name.get(vname, {}).get("pos") != want_pos:
+                changed = True
+            row_args.append(f"output.{vname}.position.{want_pos}")
+            sz = sizes.get(vname)
+            cur_x += sz[0] if sz else int(sp.get("est_w", 1280))
+        if changed:
+            subprocess.run(row_args, env=_env(), capture_output=True, text=True, timeout=8)
+
+    vnames = ",".join(v for v, _ in matched_specs)
+    print(f"SOLO_MULTI_OK disabled={','.join(phys_enabled)} virtuals={vnames}")
+
+def lock_screen() -> None:
+    """Lock the session via ScreenSaver, falling back to loginctl."""
+    env = _env()
+    r = subprocess.run([QDBUS, "org.freedesktop.ScreenSaver", "/ScreenSaver", "Lock"],
+                       env=env, capture_output=True, text=True, timeout=4)
+    if r.returncode != 0:
+        subprocess.run(["loginctl", "lock-session"], env=env, capture_output=True, text=True, timeout=4)
+    print("LOCK_OK")
+
+def wait_physical_enabled(names: list[str], timeout_s: float = 3.5) -> tuple[bool, list[dict]]:
+    """Poll until the named outputs are enabled, or the timeout expires."""
+    deadline = time.monotonic() + timeout_s
+    target = set(names)
+    outs: list[dict] = []
+    while time.monotonic() < deadline:
+        outs = parse_kscreen()
+        enabled_phys = {o["name"] for o in outs if o["name"] in target and o["enabled"]}
+        if len(enabled_phys) >= len(target) or (enabled_phys and time.monotonic() + 1.0 > deadline):
+            return True, outs
+        time.sleep(0.12)
+    return False, outs
+
+def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
+    """Restore physical outputs, panels and windows from saved state."""
+    data = {}
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"krdp-display-mode: could not read saved state: {exc}", file=sys.stderr)
+            data = {}
+    outs = parse_kscreen()
+    phys_list = data.get("physical") or discover_connected_physical(outs)
+    wins = data.get("windows") or []
+    panels = data.get("panels") or []
+    by_name = {o["name"]: o for o in outs}
+    needs_restore = ACTIVE_FLAG.exists()
+    for p in phys_list:
+        cur = by_name.get(p["name"])
+        if cur and cur["connected"] and not cur["enabled"]:
+            needs_restore = True
+
+    panels_need_restore = False
+    if only_if_needed and not needs_restore and panels:
+        cur_panels = capture_panels()
+        by_pid = {str(x.get("id")): x for x in cur_panels}
+        for sp in panels:
+            cp = by_pid.get(str(sp.get("id")))
+            if cp and (cp.get("loc") != sp.get("loc") or int(cp.get("h", 0)) != int(sp.get("h", 0))):
+                panels_need_restore = True
+                break
+    if only_if_needed and not needs_restore and not panels_need_restore:
+        print("RESTORE_NOT_NEEDED")
+        return
+
+    if lock_first:
+        lock_screen()
+
+    connected_phys = [p for p in phys_list if not (by_name.get(p["name"]) and not by_name[p["name"]]["connected"])]
+    restored_names, restore_failed_names, out_txt = _apply_enable_outputs(connected_phys)
+    if restore_failed_names:
+        err_msg = out_txt.strip().splitlines()[-1] if out_txt.strip() else "output remained disabled"
+        print(f"RESTORE_FAILED disabled={','.join(restore_failed_names)} msg={err_msg}", file=sys.stderr)
+    if restored_names:
+        time.sleep(0.25)
+    try:
+        ACTIVE_FLAG.unlink()
+    except FileNotFoundError:
+        pass
+
+    if panels:
+        restore_panels(panels)
+    if wins:
+        # First synchronous restore pass right away while RESTORE_PENDING still protects saved state
+        restore_windows(wins)
+        # Second pass after virtual output is removed & Plasma settles (clears RESTORE_PENDING)
+        subprocess.Popen(
+            [sys.executable, __file__, "_restore-wins-delayed"],
+            env=_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    else:
+        try:
+            RESTORE_PENDING.unlink()
+        except FileNotFoundError:
+            pass
+    if restore_failed_names:
+        sys.exit(2)
+    print(f"RESTORE_OK enabled={','.join(restored_names)} wins={len(wins)}")
+
+def restore_wins_delayed() -> None:
+    """Second window-restore pass after the virtual output is gone."""
+    time.sleep(1.2)
+    with _FileLock(LOCK_FILE):
+        if ACTIVE_FLAG.exists():
+            return
+        if STATE_FILE.exists():
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                restore_windows(data.get("windows") or [])
+            except (OSError, ValueError) as exc:
+                print(f"krdp-display-mode: delayed window restore failed: {exc}", file=sys.stderr)
+        try:
+            RESTORE_PENDING.unlink()
+        except FileNotFoundError:
+            pass
+
+def main() -> None:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        outs = parse_kscreen()
+        print(json.dumps({"solo_flag": ACTIVE_FLAG.exists(), "outputs": outs}, ensure_ascii=False))
+    elif cmd == "save-state":
+        with _FileLock(LOCK_FILE):
+            save_state()
+    elif cmd == "solo":
+        with _FileLock(LOCK_FILE):
+            solo(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
+    elif cmd == "scale":
+        with _FileLock(LOCK_FILE):
+            apply_virtual_scale(sys.argv[2] if len(sys.argv) > 2 else "", sys.argv[3] if len(sys.argv) > 3 else "")
+    elif cmd == "restore":
+        lock_flag = "--lock" in sys.argv[2:]
+        with _FileLock(LOCK_FILE):
+            restore(only_if_needed=False, lock_first=lock_flag)
+    elif cmd == "restore-if-needed":
+        with _FileLock(LOCK_FILE):
+            restore(only_if_needed=True, lock_first=False)
+    elif cmd == "solo-multi":
+        spec = sys.argv[2] if len(sys.argv) > 2 else "[]"
+        excl = ("--no-exclusive" not in sys.argv[3:])
+        skip_save = ("--skip-save" in sys.argv[3:])
+        with _FileLock(LOCK_FILE):
+            solo_multi(spec, exclusive=excl, skip_save=skip_save)
+    elif cmd == "wake-lock":
+        with _FileLock(LOCK_FILE):
+            wake_lock()
+    elif cmd == "lock":
+        lock_screen()
+    elif cmd == "_restore-wins-delayed":
+        restore_wins_delayed()
+    elif cmd == "_fit-wins-delayed":
+        fit_windows_delayed()
+    else:
+        print("Usage: krdp-display-mode [status|save-state|solo|restore|restore-if-needed]")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()

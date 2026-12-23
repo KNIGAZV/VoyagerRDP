@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a bug in Enhanced KRdp
+labels: [bug]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - Distro & version (e.g. Kubuntu 26.04):
+        - Plasma / Qt / FreeRDP versions:
+        - GPU (NVIDIA / AMD / Intel):
+        - Client (Windows mstsc, Android Windows App, xfreerdp3):
+        - Monitor layout & scaling:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `journalctl --user -u krdp-enhanced -n 80 --no-pager` (redact passwords/private IPs!).
+      render: shell

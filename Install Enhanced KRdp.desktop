@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install Enhanced KRdp
+Name[ru]=Установить Enhanced KRdp
+Comment=One-click setup for Enhanced KRdp (KDE Plasma 6 Wayland)
+Comment[ru]=Автоматическая установка удалённого рабочего стола Enhanced KRdp
+Exec=sh -c "cd \"\\$(dirname \"\\$1\")\" && ./install.sh; rc=\\$?; echo; printf 'Press Enter to close / Нажмите Enter, чтобы закрыть... '; read -r _; exit \\$rc" sh %k
+Icon=preferences-desktop-remote-desktop
+Terminal=true
+Categories=System;

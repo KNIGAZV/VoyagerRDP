@@ -1,0 +1,454 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+# Per-user setup wizard for packaged Enhanced KRdp (DEB / RPM / Arch).
+# Works both in a terminal and via KDE/GTK dialogs (kdialog / zenity).
+set -euo pipefail
+
+BIN_SERVER="${KRDP_PACKAGED_BIN:-/usr/bin/krdpserver-enhanced}"
+HELPER_BIN="${KRDP_PACKAGED_HELPER:-/usr/bin/krdp-display-mode}"
+SAM_BIN="${KRDP_PACKAGED_SAM:-/usr/bin/krdp-setup-sam}"
+DESKTOP_ID="org.kde.krdpserver-enhanced"
+
+DATA_DIR="$HOME/.local/share/krdp"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_FILE="$UNIT_DIR/krdp-enhanced.service"
+CONFIG_FILE="$HOME/.config/krdpserverrc"
+CERT_FILE="$DATA_DIR/server.crt"
+KEY_FILE="$DATA_DIR/server.key"
+SAM_FILE="$DATA_DIR/sam.db"
+
+ASSUME_YES=0
+OPT_PORT=""
+OPT_ADDRESS="0.0.0.0"
+OPT_VIDEO="auto"
+PASSWORD_STDIN=0
+DO_INPUT_GROUP=1
+DO_FIREWALL=1
+START_SERVICE=1
+MODE_UNINSTALL=0
+LANG_MODE=""
+
+ARGS=("$@")
+for ((i=0; i<${#ARGS[@]}; i++)); do
+  if [[ "${ARGS[$i]}" == "--lang" && $((i+1)) -lt ${#ARGS[@]} ]]; then
+    LANG_MODE="${ARGS[$((i+1))]}"
+  elif [[ "${ARGS[$i]}" == --lang=* ]]; then
+    LANG_MODE="${ARGS[$i]#*=}"
+  fi
+done
+if [[ -z "$LANG_MODE" ]]; then
+  LOC="${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}"
+  if [[ "${LOC,,}" == ru* ]]; then LANG_MODE="ru"; else LANG_MODE="en"; fi
+fi
+case "$LANG_MODE" in
+  en|ru) ;;
+  *) echo "Invalid --lang value '$LANG_MODE' (expected: en or ru)." >&2; exit 2 ;;
+esac
+t() { if [[ "$LANG_MODE" == "ru" ]]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+
+usage() {
+  if [[ "$LANG_MODE" == "ru" ]]; then
+    cat << 'RU_EOF'
+Использование: krdp-enhanced-setup [параметры]
+  --yes               Не спрашивать подтверждений
+  --port N            Порт RDP (1..65535; по умолчанию 3389 или 3391)
+  --address ADDR      Адрес прослушивания (по умолчанию 0.0.0.0)
+  --video MODE        auto | nvenc | software
+  --password-stdin    Прочитать пароль RDP из stdin
+  --no-input-group    Не добавлять пользователя в группу input
+  --no-firewall       Не менять правила фаервола
+  --no-start          Настроить без запуска службы
+  --uninstall-user    Остановить и удалить пользовательскую службу/настройки
+  --lang en|ru        Язык сообщений
+  -h, --help          Показать справку
+RU_EOF
+  else
+    cat << 'EN_EOF'
+Usage: krdp-enhanced-setup [options]
+  --yes               Accept defaults without prompting
+  --port N            RDP port (1..65535; default 3389 or 3391)
+  --address ADDR      Bind address (default 0.0.0.0)
+  --video MODE        auto | nvenc | software
+  --password-stdin    Read RDP password from stdin
+  --no-input-group    Do not add user to input group
+  --no-firewall       Do not modify firewall rules
+  --no-start          Configure without starting the service
+  --uninstall-user    Stop and remove per-user service and config
+  --lang en|ru        Output language
+  -h, --help          Show this help
+EN_EOF
+  fi
+}
+
+need_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "$(t "Missing value for" "Не указано значение для") $1" >&2
+    exit 2
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --yes|-y) ASSUME_YES=1; shift ;;
+    --port) need_arg "$1" "$#"; OPT_PORT="$2"; shift 2 ;;
+    --address) need_arg "$1" "$#"; OPT_ADDRESS="$2"; shift 2 ;;
+    --video) need_arg "$1" "$#"; OPT_VIDEO="$2"; shift 2 ;;
+    --password-stdin) PASSWORD_STDIN=1; shift ;;
+    --no-input-group) DO_INPUT_GROUP=0; shift ;;
+    --no-firewall) DO_FIREWALL=0; shift ;;
+    --no-start) START_SERVICE=0; shift ;;
+    --uninstall-user) MODE_UNINSTALL=1; shift ;;
+    --lang) need_arg "$1" "$#"; shift 2 ;;
+    --lang=*) shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "$(t "Unknown option" "Неизвестный параметр"): $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [[ -n "$OPT_PORT" ]]; then
+  if ! [[ "$OPT_PORT" =~ ^[0-9]+$ ]] || (( OPT_PORT < 1 || OPT_PORT > 65535 )); then
+    echo "$(t "Invalid --port (1..65535):" "Некорректный --port (1..65535):") $OPT_PORT" >&2
+    exit 2
+  fi
+fi
+case "$OPT_VIDEO" in
+  auto|nvenc|software) ;;
+  *) echo "$(t "Invalid --video (auto|nvenc|software):" "Некорректный --video (auto|nvenc|software):") $OPT_VIDEO" >&2; exit 2 ;;
+esac
+
+if [[ $MODE_UNINSTALL -eq 1 ]]; then
+  systemctl --user disable --now krdp-enhanced.service 2>/dev/null || true
+  if [[ -x "$HELPER_BIN" ]]; then
+    "$HELPER_BIN" restore-if-needed 2>/dev/null || true
+  fi
+  rm -f "$UNIT_FILE"
+  systemctl --user daemon-reload 2>/dev/null || true
+  echo "[OK] $(t "Per-user krdp-enhanced.service removed. Data kept in" "Пользовательская служба krdp-enhanced.service удалена. Данные оставлены в") $DATA_DIR"
+  exit 0
+fi
+
+GUI_TOOL=""
+if command -v kdialog >/dev/null 2>&1; then GUI_TOOL="kdialog"
+elif command -v zenity >/dev/null 2>&1; then GUI_TOOL="zenity"
+fi
+USE_GUI=0
+if [[ ! -t 0 && $ASSUME_YES -eq 0 && $PASSWORD_STDIN -eq 0 && -n "${DISPLAY:-${WAYLAND_DISPLAY:-}}" && -n "$GUI_TOOL" ]]; then
+  USE_GUI=1
+fi
+
+say()  { printf '==> %s\n' "$*"; }
+ok()   { printf '[OK] %s\n' "$*"; }
+warn() { printf '[!] %s\n' "$*"; }
+
+# gui_dialog MODE TEXT [TITLE] — single place for kdialog/zenity differences.
+# MODE: error | yesno | password | sorry | info. TITLE is used by zenity --password.
+gui_dialog() {
+  local mode="$1" text="$2" title="${3:-Enhanced KRdp}"
+  if [[ "$GUI_TOOL" == "kdialog" ]]; then
+    case "$mode" in
+      error)    kdialog --title "Enhanced KRdp" --error "$text" ;;
+      yesno)    kdialog --title "Enhanced KRdp" --yesno "$text" ;;
+      password) kdialog --title "Enhanced KRdp" --password "$text" ;;
+      sorry)    kdialog --title "Enhanced KRdp" --sorry "$text" ;;
+      info)     kdialog --title "Enhanced KRdp" --msgbox "$text" ;;
+    esac
+  else
+    case "$mode" in
+      error)    zenity --error --title="Enhanced KRdp" --text="$text" ;;
+      yesno)    zenity --question --title="Enhanced KRdp" --text="$text" ;;
+      password) zenity --password --title="$title" ;;
+      sorry)    zenity --warning --title="Enhanced KRdp" --text="$text" ;;
+      info)     zenity --info --title="Enhanced KRdp" --text="$text" ;;
+    esac
+  fi
+}
+
+fail() {
+  printf '[%s] %s\n' "$(t "ERROR" "ОШИБКА")" "$*" >&2
+  if [[ $USE_GUI -eq 1 ]]; then
+    gui_dialog error "$*" >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+ask_yes_no() {
+  local prompt="$1" def="${2:-y}"
+  if [[ $ASSUME_YES -eq 1 ]]; then [[ "$def" == "y" ]]; return; fi
+  if [[ $USE_GUI -eq 1 ]]; then
+    gui_dialog yesno "$prompt" >/dev/null 2>&1
+    return
+  fi
+  local hint="[Y/n]"; [[ "$def" == "n" ]] && hint="[y/N]"
+  local ans=""; read -r -p "$prompt $hint: " ans || true; ans="${ans,,}"
+  [[ -z "$ans" ]] && { [[ "$def" == "y" ]]; return; }
+  [[ "$ans" == "y" || "$ans" == "yes" || "$ans" == "д" || "$ans" == "да" ]]
+}
+
+ask_password() {
+  local p1="" p2=""
+  if [[ $PASSWORD_STDIN -eq 1 ]]; then
+    IFS= read -r p1 || true
+    [[ -n "$p1" ]] || fail "$(t "Empty password on stdin." "Пустой пароль в stdin.")"
+    printf '%s' "$p1"; return
+  fi
+  if [[ $USE_GUI -eq 1 ]]; then
+    while true; do
+      p1="$(gui_dialog password "$(t "Choose an RDP password (user: $USER)" "Придумайте пароль RDP (пользователь: $USER)")" "Enhanced KRdp — $USER")" || fail "$(t "Cancelled." "Отменено.")"
+      p2="$(gui_dialog password "$(t "Confirm password" "Повторите пароль")" "Enhanced KRdp — $(t "confirm" "повторите")")" || fail "$(t "Cancelled." "Отменено.")"
+      [[ -n "$p1" ]] || continue
+      [[ "$p1" == "$p2" ]] && { printf '%s' "$p1"; return; }
+      gui_dialog sorry "$(t "Passwords do not match." "Пароли не совпали.")" >/dev/null 2>&1 || true
+    done
+  fi
+  if [[ $ASSUME_YES -eq 1 && ! -t 0 ]]; then
+    fail "$(t "Pass --password-stdin for non-interactive setup." "Передайте --password-stdin для неинтерактивной настройки.")"
+  fi
+  while true; do
+    read -r -s -p "$(t "Choose an RDP password (user '$USER'): " "Придумайте пароль RDP (пользователь '$USER'): ")" p1; echo >&2
+    read -r -s -p "$(t "Confirm password: " "Повторите пароль: ")" p2; echo >&2
+    [[ -n "$p1" ]] || { echo "$(t "Password cannot be empty." "Пароль не может быть пустым.")" >&2; continue; }
+    [[ "$p1" == "$p2" ]] && { printf '%s' "$p1"; return; }
+    echo "$(t "Passwords do not match." "Пароли не совпали.")" >&2
+  done
+}
+
+run_root() {
+  if [[ $(id -u) -eq 0 ]]; then "$@"
+  elif [[ $USE_GUI -eq 1 ]] && command -v pkexec >/dev/null 2>&1; then pkexec "$@"
+  else sudo "$@"
+  fi
+}
+
+port_in_use() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    local out
+    out="$(ss -tln 2>/dev/null | awk '{print $4}' || true)"
+    grep -qE "[:.]${port}$" <<<"$out"
+  else
+    python3 - "$port" << 'PY_PORT'
+import socket, sys
+s = socket.socket()
+try:
+    s.bind(("0.0.0.0", int(sys.argv[1])))
+    s.close()
+    sys.exit(1)
+except OSError:
+    sys.exit(0)
+PY_PORT
+  fi
+}
+
+get_primary_ip() {
+  local ip=""
+  if command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+  fi
+  if [[ -z "$ip" ]] && command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  printf '%s' "${ip:-$(t "<this-PC-IP>" "<IP-этого-ПК>")}"
+}
+
+[[ -x "$BIN_SERVER" ]] || fail "$(t "Missing packaged binary:" "Не найден бинарник пакета:") $BIN_SERVER"
+
+VIDEO_BACKEND="$OPT_VIDEO"
+if [[ "$VIDEO_BACKEND" == "auto" ]]; then
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then VIDEO_BACKEND="nvenc"; else VIDEO_BACKEND="software"; fi
+fi
+
+CHOSEN_PORT="$OPT_PORT"
+if [[ -z "$CHOSEN_PORT" ]]; then
+  if systemctl --user is-active --quiet krdp-enhanced.service 2>/dev/null; then
+    CUR_PORT="$(grep -oE '\-\-port [0-9]+' "$UNIT_FILE" 2>/dev/null | awk '{print $2}' | head -n1 || true)"
+    CHOSEN_PORT="${CUR_PORT:-3389}"
+  elif ! port_in_use 3389; then CHOSEN_PORT=3389
+  elif ! port_in_use 3391; then CHOSEN_PORT=3391
+  else fail "$(t "Ports 3389 and 3391 are busy. Pass --port." "Порты 3389 и 3391 заняты. Укажите --port.")"
+  fi
+fi
+
+ALLOW_VIRTUAL=""
+if [[ -r /proc/bus/input/devices ]]; then
+  if grep -qi 'keyd virtual keyboard' /proc/bus/input/devices; then ALLOW_VIRTUAL="keyd virtual keyboard,keyd virtual pointer"
+  elif grep -qi 'kanata' /proc/bus/input/devices; then ALLOW_VIRTUAL="kanata"
+  fi
+fi
+
+mkdir -p "$DATA_DIR" "$UNIT_DIR"
+if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
+  say "$(t "Generating TLS certificate..." "Создаю TLS-сертификат...")"
+  openssl req -x509 -newkey rsa:4096 -nodes -days 3650 -subj "/CN=$(hostname -s 2>/dev/null || echo krdp)" \
+    -keyout "$KEY_FILE" -out "$CERT_FILE" >/dev/null 2>&1
+  chmod 600 "$KEY_FILE"
+fi
+
+# set_sam_password: ask for a password and store it in the SAM DB (kept in a local var).
+set_sam_password() {
+  local pw
+  pw="$(ask_password)"
+  printf '%s\n' "$pw" | "$SAM_BIN" --stdin "$USER" "$SAM_FILE"
+}
+
+if [[ -f "$SAM_FILE" && $PASSWORD_STDIN -eq 0 ]]; then
+  if ! ask_yes_no "$(t "Keep existing RDP password ($SAM_FILE)?" "Оставить текущий пароль RDP ($SAM_FILE)?")" "y"; then
+    set_sam_password
+  fi
+else
+  set_sam_password
+fi
+
+python3 - "$CONFIG_FILE" << 'PY_RC'
+import datetime, pathlib, shutil, sys
+p = pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True)
+today = datetime.date.today().strftime("%Y%m%d")
+if p.exists():
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    if "SystemUserEnabled=true" in txt: sys.exit(0)
+    shutil.copy2(p, p.with_name(p.name + f".bak_{today}"))
+    out, in_gen, wrote = [], False, False
+    for line in txt.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_gen and not wrote: out.append("SystemUserEnabled=true"); wrote = True
+            in_gen = (s.lower() == "[general]"); out.append(line); continue
+        if in_gen and s.startswith("SystemUserEnabled="):
+            if not wrote: out.append("SystemUserEnabled=true"); wrote = True
+            continue
+        out.append(line)
+    if not wrote:
+        if not in_gen:
+            if out and out[-1].strip(): out.append("")
+            out.append("[General]")
+        out.append("SystemUserEnabled=true")
+    p.write_text("\n".join(out) + "\n", encoding="utf-8")
+else:
+    p.write_text("[General]\nSystemUserEnabled=true\n", encoding="utf-8")
+PY_RC
+
+NEED_RELOGIN=0
+if [[ $DO_INPUT_GROUP -eq 1 && " $(id -nG "$USER") " != *" input "* ]]; then
+  if ask_yes_no "$(t "Add '$USER' to the input group for local keyboard takeover?" "Добавить '$USER' в группу input для перехвата консоли с клавиатуры?")" "y"; then
+    if run_root usermod -aG input "$USER"; then
+      NEED_RELOGIN=1
+    else
+      warn "$(t "Could not add user to input group." "Не удалось добавить в группу input.")"
+    fi
+  fi
+fi
+
+# add_firewall_rules TOOL PORT: open PORT for LAN/VPN subnets only.
+add_firewall_rules() {
+  local tool="$1" port="$2"
+  case "$tool" in
+    ufw)
+      run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do ufw allow from "$net" to any port "$1" proto tcp comment "Enhanced KRdp LAN/VPN"; done' _ "$port" ;;
+    firewalld)
+      run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$net\" port port=\"$1\" protocol=\"tcp\" accept"; done; firewall-cmd --reload' _ "$port" ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ $DO_FIREWALL -eq 1 ]]; then
+  if command -v ufw >/dev/null 2>&1; then
+    UFW_OUT="$(ufw status 2>/dev/null || true)"
+    if grep -qi '^Status: active' <<<"$UFW_OUT" && ! grep -qE "(^|[[:space:]])${CHOSEN_PORT}(/tcp)?[[:space:]].*ALLOW" <<<"$UFW_OUT"; then
+      if ask_yes_no "$(t "Open port ${CHOSEN_PORT}/tcp in UFW for LAN/VPN subnets only?" "Открыть порт ${CHOSEN_PORT}/tcp в UFW только для домашней сети и VPN?")" "y"; then
+        add_firewall_rules ufw "$CHOSEN_PORT" || true
+      fi
+    fi
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    FW_PORTS="$(firewall-cmd --list-ports 2>/dev/null || true)"
+    if ! grep -qw "${CHOSEN_PORT}/tcp" <<<"$FW_PORTS"; then
+      if ask_yes_no "$(t "Open port ${CHOSEN_PORT}/tcp in firewalld for LAN/VPN subnets only?" "Открыть порт ${CHOSEN_PORT}/tcp в firewalld только для домашней сети и VPN?")" "y"; then
+        add_firewall_rules firewalld "$CHOSEN_PORT" || true
+      fi
+    fi
+  fi
+fi
+
+if [[ -f "$UNIT_FILE" ]]; then
+  cp -p "$UNIT_FILE" "${UNIT_FILE}.bak_$(date +%Y%m%d)"
+fi
+{
+  cat << UNIT_EOF
+[Unit]
+Description=Enhanced KRdp Server (KDE Plasma 6 Wayland)
+After=plasma-workspace.target
+
+[Service]
+Type=simple
+ExecStartPre=-${HELPER_BIN} restore-if-needed
+ExecStart=${BIN_SERVER} --plasma --desktopfile ${DESKTOP_ID} --address ${OPT_ADDRESS} --port ${CHOSEN_PORT} --certificate %h/.local/share/krdp/server.crt --certificate-key %h/.local/share/krdp/server.key
+ExecStopPost=-${HELPER_BIN} restore-if-needed
+
+Environment=KRDP_DESKTOP_VIDEO=${VIDEO_BACKEND}
+Environment=KRDP_SAM_FILE=%h/.local/share/krdp/sam.db
+Environment=KRDP_SINGLE_CLIENT_VIRTUAL=1
+Environment=KRDP_VIRTUAL_EXCLUSIVE=1
+Environment=KRDP_PHONE_TARGET_WIDTH=600
+Environment=KRDP_PHONE_SCALE=1.5
+Environment=KRDP_PHONE_PANEL_LOCATION=left
+Environment=KRDP_PHONE_PANEL_HEIGHT=56
+Environment=KRDP_PHONE_PANEL_ROWS=1
+Environment=KRDP_LOCK_ON_DISCONNECT=1
+Environment=KRDP_LOCAL_TAKEOVER=1
+UNIT_EOF
+  if [[ -n "$ALLOW_VIRTUAL" ]]; then
+    printf 'Environment="KRDP_INPUT_ALLOW_VIRTUAL=%s"\n' "$ALLOW_VIRTUAL"
+  fi
+  cat << 'UNIT_TAIL'
+
+Environment=QT_QPA_PLATFORM=wayland
+Environment=QT_LOGGING_RULES=org.kde.krdp*=true
+LimitNOFILE=524288
+MemoryMax=2G
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target
+UNIT_TAIL
+} > "$UNIT_FILE"
+
+if command -v kbuildsycoca6 >/dev/null 2>&1; then
+  kbuildsycoca6 >/dev/null 2>&1 || true
+fi
+if [[ $START_SERVICE -eq 1 ]]; then
+  systemctl --user daemon-reload
+  systemctl --user enable --now krdp-enhanced.service
+  sleep 2
+  systemctl --user is-active --quiet krdp-enhanced.service || { journalctl --user -u krdp-enhanced.service -n 20 --no-pager >&2 || true; fail "$(t "Service failed to start." "Служба не запустилась.")"; }
+  ok "$(t "krdp-enhanced.service is active" "Служба krdp-enhanced.service запущена")"
+else
+  systemctl --user daemon-reload || true
+fi
+
+IP="$(get_primary_ip)"
+RDP_FILE="$DATA_DIR/Enhanced-KRdp.rdp"
+cat > "$RDP_FILE" << RDP_EOF
+full address:s:${IP}:${CHOSEN_PORT}
+username:s:${USER}
+use multimon:i:1
+span monitors:i:0
+screen mode id:i:2
+enablecredsspsupport:i:1
+authentication level:i:2
+prompt for credentials:i:1
+desktopwidth:i:1920
+desktopheight:i:1080
+RDP_EOF
+chmod 644 "$RDP_FILE"
+if [[ -d "$HOME/Desktop" ]]; then
+  cp -f "$RDP_FILE" "$HOME/Desktop/Enhanced-KRdp.rdp"
+  chmod 644 "$HOME/Desktop/Enhanced-KRdp.rdp"
+fi
+
+MSG="$(t "Enhanced KRdp is ready!\nAddress: ${IP}:${CHOSEN_PORT}\nUsername: ${USER}\nWindows shortcut: ${RDP_FILE} (multi-monitor enabled)." "Enhanced KRdp готов!\nАдрес: ${IP}:${CHOSEN_PORT}\nЛогин: ${USER}\nЯрлык для Windows: ${RDP_FILE} (все мониторы уже включены).")"
+if [[ $NEED_RELOGIN -eq 1 ]]; then
+  MSG+=$'\n'"$(t "Log out and back in once for local keyboard takeover." "Один раз выйдите и войдите обратно для перехвата с клавиатуры.")"
+fi
+printf '\n%b\n' "$MSG"
+if [[ $USE_GUI -eq 1 ]]; then
+  gui_dialog info "$(printf '%b' "$MSG")" >/dev/null 2>&1 || true
+fi

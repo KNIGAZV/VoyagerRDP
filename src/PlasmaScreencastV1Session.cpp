@@ -1,0 +1,1644 @@
+// SPDX-FileCopyrightText: 2023 Aleix Pol Gonzalez <aleix.pol_gonzalez@mercedes-benz.com>
+//
+// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+
+#include "PlasmaScreencastV1Session.h"
+
+#include <QClipboard>
+#include <QDBusConnection>
+#include <QDBusInterface>
+#include <QDBusReply>
+#include <QDateTime>
+#include <QDir>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QKeyEvent>
+#include <QMimeData>
+#include <QMouseEvent>
+#include <QProcess>
+#include <QScreen>
+#include <QSocketNotifier>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <linux/input.h>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+std::atomic<int> s_liveSessions{0};
+std::atomic<int> s_liveSoloSessions{0};
+std::atomic<qint64> s_lastLocalUnlockMs{0};
+
+QString resolveDisplayModeHelper()
+{
+    const QByteArray env = qgetenv("KRDP_DISPLAY_HELPER");
+    if (!env.isEmpty()) {
+        return QString::fromUtf8(env);
+    }
+    const QString inPath = QStandardPaths::findExecutable(QStringLiteral("krdp-display-mode"));
+    if (!inPath.isEmpty()) {
+        return inPath;
+    }
+    const QString localBin = QStandardPaths::writableLocation(QStandardPaths::HomeLocation)
+                           + QStringLiteral("/.local/bin/krdp-display-mode");
+    if (std::filesystem::exists(localBin.toStdString())) {
+        return localBin;
+    }
+    return QString();
+}
+
+QStringList parseEnvList(const char *varName)
+{
+    const QString raw = QString::fromUtf8(qgetenv(varName));
+    QStringList out;
+    for (const QString &part : raw.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+        const QString trimmed = part.trimmed();
+        if (!trimmed.isEmpty()) {
+            out.append(trimmed);
+        }
+    }
+    return out;
+}
+}
+#include <QWaylandClientExtensionTemplate>
+#include <qpa/qplatformnativeinterface.h>
+
+#include <KSystemClipboard>
+
+#include <linux/input-event-codes.h>
+#include <sys/mman.h>
+#include <xkbcommon/xkbcommon.h>
+
+#include "qwayland-fake-input.h"
+#include "qwayland-wayland.h"
+#include "screencasting_p.h"
+
+#include "RdpConnection.h"
+#include "VideoStream.h"
+#include "krdp_logging.h"
+
+namespace KRdp
+{
+static QImage wrapPipeWireFrameZeroCopy(const std::shared_ptr<PipeWireFrameData> &df)
+{
+    if (!df || !df->data || df->size.isEmpty() || df->stride <= 0) {
+        return {};
+    }
+    if (qEnvironmentVariableIsSet("KRDP_COPY_PIPEWIRE")) {
+        return df->toImage().copy();
+    }
+    QImage::Format fmt = QImage::Format_Invalid;
+    switch (df->format) {
+    case SPA_VIDEO_FORMAT_BGRA:
+        fmt = QImage::Format_ARGB32_Premultiplied;
+        break;
+    case SPA_VIDEO_FORMAT_BGRx:
+        fmt = QImage::Format_RGB32;
+        break;
+    case SPA_VIDEO_FORMAT_RGBA:
+        fmt = QImage::Format_RGBA8888_Premultiplied;
+        break;
+    case SPA_VIDEO_FORMAT_RGBx:
+        fmt = QImage::Format_RGBX8888;
+        break;
+    default:
+        return df->toImage();
+    }
+    // Wrap PipeWire SHM buffer directly without libKPipeWire's 29 MB rgbSwapped_inplace() CPU pass.
+    // Lifetime is pinned by VideoFrame::rawOwner until sendFrame() completes.
+    return QImage(static_cast<const uchar *>(df->data), df->size.width(), df->size.height(), df->stride, fmt);
+}
+
+// Shared capture path for every PipeWire frame callback: zero-copy wrap, owner
+// pinning, damage forwarding and capture timing. The returned frame keeps
+// rawOwner alive until it has been delivered (sendFrame() completes).
+static std::optional<VideoFrame> buildVideoFrameFromPipeWire(const PipeWireFrame &frame)
+{
+    if (!frame.dataFrame) {
+        return std::nullopt;
+    }
+
+    VideoFrame out{};
+    const auto copyStarted = std::chrono::steady_clock::now();
+    out.raw = wrapPipeWireFrameZeroCopy(frame.dataFrame);
+    if (!qEnvironmentVariableIsSet("KRDP_COPY_PIPEWIRE")) {
+        out.rawOwner = frame.dataFrame;
+    }
+    out.captureCopyMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copyStarted).count();
+    if (frame.damage.has_value()) {
+        out.hasDamage = true;
+        out.damage = *frame.damage;
+    }
+    if (out.raw.isNull()) {
+        return std::nullopt;
+    }
+    return out;
+}
+
+class FakeInput : public QWaylandClientExtensionTemplate<FakeInput>, public QtWayland::org_kde_kwin_fake_input
+{
+public:
+    FakeInput()
+        : QWaylandClientExtensionTemplate<FakeInput>(4)
+    {
+        connect(this, &FakeInput::activeChanged, this, [this]() {
+            if (isActive() && !m_authenticated) {
+                m_authenticated = true;
+                authenticate(QStringLiteral("org.kde.krdpserver"), QStringLiteral("Remote Desktop Input"));
+                qCInfo(KRDP) << "FakeInput authenticated via activeChanged";
+            }
+        });
+        initialize();
+        if (isActive() && !m_authenticated) {
+            m_authenticated = true;
+            authenticate(QStringLiteral("org.kde.krdpserver"), QStringLiteral("Remote Desktop Input"));
+            qCInfo(KRDP) << "FakeInput authenticated on init";
+        } else if (!isActive()) {
+            qCWarning(KRDP) << "FakeInput not yet active on init";
+        }
+    }
+    bool m_authenticated = false;
+};
+
+namespace
+{
+struct XKBStateDeleter {
+    void operator()(struct xkb_state *state) const
+    {
+        xkb_state_unref(state);
+    }
+};
+struct XKBKeymapDeleter {
+    void operator()(struct xkb_keymap *keymap) const
+    {
+        xkb_keymap_unref(keymap);
+    }
+};
+struct XKBContextDeleter {
+    void operator()(struct xkb_context *context) const
+    {
+        xkb_context_unref(context);
+    }
+};
+using ScopedXKBState = std::unique_ptr<struct xkb_state, XKBStateDeleter>;
+using ScopedXKBKeymap = std::unique_ptr<struct xkb_keymap, XKBKeymapDeleter>;
+using ScopedXKBContext = std::unique_ptr<struct xkb_context, XKBContextDeleter>;
+}
+class Xkb : public QtWayland::wl_keyboard
+{
+public:
+    struct Code {
+        const uint32_t level;
+        const uint32_t code;
+        const uint32_t layout;
+        const bool switchLayout;
+    };
+    std::optional<Code> keycodeFromKeysym(xkb_keysym_t keysym)
+    {
+        /* The offset between KEY_* numbering, and keycodes in the XKB evdev
+         * dataset. */
+        static const uint EVDEV_OFFSET = 8;
+        if (!m_keymap || !m_state) {
+            return {};
+        }
+
+        const auto activeLayout = xkb_state_serialize_layout(m_state.get(), XKB_STATE_LAYOUT_EFFECTIVE);
+        const xkb_keycode_t minCode = xkb_keymap_min_keycode(m_keymap.get());
+        const xkb_keycode_t maxCode = xkb_keymap_max_keycode(m_keymap.get());
+        auto searchLayout = [&](xkb_layout_index_t layout, bool needsSwitch) -> std::optional<Code> {
+            for (xkb_keycode_t keycode = minCode; keycode < maxCode; keycode++) {
+                uint levelCount = xkb_keymap_num_levels_for_key(m_keymap.get(), keycode, layout);
+                for (uint currentLevel = 0; currentLevel < levelCount; currentLevel++) {
+                    const xkb_keysym_t *syms;
+                    uint num_syms = xkb_keymap_key_get_syms_by_level(m_keymap.get(), keycode, layout, currentLevel, &syms);
+                    for (uint sym = 0; sym < num_syms; sym++) {
+                        if (syms[sym] == keysym) {
+                            return Code{currentLevel, keycode - EVDEV_OFFSET, layout, needsSwitch};
+                        }
+                    }
+                }
+            }
+            return {};
+        };
+
+        if (auto found = searchLayout(activeLayout, false)) {
+            return found;
+        }
+        const xkb_layout_index_t numLayouts = xkb_keymap_num_layouts(m_keymap.get());
+        for (xkb_layout_index_t l = 0; l < numLayouts; ++l) {
+            if (l == activeLayout) continue;
+            if (auto found = searchLayout(l, true)) {
+                return found;
+            }
+        }
+        return {};
+    }
+
+    void setEffectiveLayout(uint32_t layout)
+    {
+        if (m_state) {
+            xkb_state_update_mask(m_state.get(), 0, 0, 0, 0, 0, layout);
+        }
+    }
+
+    static Xkb *self()
+    {
+        static Xkb self;
+        return &self;
+    }
+
+private:
+    Xkb()
+    {
+        m_ctx.reset(xkb_context_new(XKB_CONTEXT_NO_FLAGS));
+        if (!m_ctx) {
+            qCWarning(KRDP) << "Failed to create xkb context";
+            return;
+        }
+        m_keymap.reset(xkb_keymap_new_from_names(m_ctx.get(), nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS));
+        if (!m_keymap) {
+            qCWarning(KRDP) << "Failed to create the keymap";
+            return;
+        }
+        m_state.reset(xkb_state_new(m_keymap.get()));
+        if (!m_state) {
+            qCWarning(KRDP) << "Failed to create the xkb state";
+            return;
+        }
+
+        QPlatformNativeInterface *nativeInterface = qGuiApp->platformNativeInterface();
+        auto seat = static_cast<wl_seat *>(nativeInterface->nativeResourceForIntegration("wl_seat"));
+        init(wl_seat_get_keyboard(seat));
+    }
+
+    void keyboard_keymap(uint32_t format, int32_t fd, uint32_t size) override
+    {
+        if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+            qCWarning(KRDP) << "unknown keymap format:" << format;
+            close(fd);
+            return;
+        }
+
+        char *map_str = static_cast<char *>(mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0));
+        if (map_str == MAP_FAILED) {
+            close(fd);
+            return;
+        }
+
+        m_keymap.reset(xkb_keymap_new_from_string(m_ctx.get(), map_str, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS));
+        munmap(map_str, size);
+        close(fd);
+
+        if (m_keymap)
+            m_state.reset(xkb_state_new(m_keymap.get()));
+        else
+            m_state.reset(nullptr);
+    }
+
+    void keyboard_modifiers(uint32_t, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group) override
+    {
+        if (m_state) {
+            xkb_state_update_mask(m_state.get(), mods_depressed, mods_latched, mods_locked, 0, 0, group);
+        }
+    }
+
+    ScopedXKBContext m_ctx;
+    ScopedXKBKeymap m_keymap;
+    ScopedXKBState m_state;
+};
+
+
+class LocalTakeoverMonitor : public QObject
+{
+    Q_OBJECT
+public:
+    struct SessionEntry {
+        const void *owner = nullptr;
+        QPointer<RdpConnection> conn;
+        bool *kickedFlag = nullptr;
+    };
+
+    static LocalTakeoverMonitor &instance()
+    {
+        static LocalTakeoverMonitor s;
+        return s;
+    }
+
+    static bool enabled()
+    {
+        return qgetenv("KRDP_LOCAL_TAKEOVER") == "1";
+    }
+
+    void registerSession(const void *owner, RdpConnection *conn, bool *kickedFlag)
+    {
+        if (!enabled() || !conn) {
+            return;
+        }
+        ensureInitialized();
+        unregisterSession(owner);
+        m_sessions.push_back(SessionEntry{owner, conn, kickedFlag});
+        queryScreenLocked();
+        scanInputDevices();
+        if (!m_rescanTimer->isActive()) {
+            m_rescanTimer->start();
+        }
+        qCInfo(KRDP) << "LocalTakeoverMonitor registered session; active=" << m_sessions.size()
+                     << "devices=" << m_devices.size() << "locked=" << m_screenLocked;
+    }
+
+    void unregisterSession(const void *owner)
+    {
+        for (auto it = m_sessions.begin(); it != m_sessions.end();) {
+            if (it->owner == owner || it->conn.isNull()) {
+                it = m_sessions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (m_sessions.empty()) {
+            if (m_rescanTimer) {
+                m_rescanTimer->stop();
+            }
+            closeInputDevices();
+        }
+    }
+
+    void noteRemoteInput(bool isKeyPress)
+    {
+        // Only key presses feed the unlock heuristic; pointer/touch activity is ignored.
+        if (!enabled() || !isKeyPress) {
+            return;
+        }
+        m_lastRemoteKeyMs = QDateTime::currentMSecsSinceEpoch();
+    }
+
+    // Activity ages are compared against fixed windows; a missing timestamp
+    // maps to an age older than any window so the unlock heuristics behave
+    // exactly as before.
+    static constexpr qint64 kNoActivityAgeMs = 999999999LL;
+    static constexpr qint64 kLocalUnlockWindowMs = 15000;
+    static constexpr qint64 kRemoteKeyGraceMs = 2000;
+    static constexpr qint64 kWakeLockGapLockedMs = 15000;
+    static constexpr qint64 kWakeLockGapUnlockedMs = 2500;
+    static constexpr qint64 kMouseTickResetMs = 400;
+    static constexpr int kMouseWakeDistance = 12;
+    static constexpr int kRescanIntervalMs = 10000;
+
+    static qint64 activityAgeMs(qint64 now, qint64 stamp)
+    {
+        return stamp > 0 ? now - stamp : kNoActivityAgeMs;
+    }
+
+private Q_SLOTS:
+    void onScreenSaverActiveChanged(bool active)
+    {
+        if (!enabled()) {
+            return;
+        }
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        m_screenLocked = active;
+        if (active) {
+            m_lastWakeLockMs = now;
+            qCInfo(KRDP) << "LocalTakeoverMonitor: screen locked";
+            return;
+        }
+
+        // Drop sessions whose RDP connection vanished while the screen was locked.
+        for (auto it = m_sessions.begin(); it != m_sessions.end();) {
+            if (it->conn.isNull()) {
+                it = m_sessions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (m_sessions.empty()) {
+            return;
+        }
+
+        const qint64 physKeyAge = activityAgeMs(now, m_lastPhysicalKeyMs);
+        const qint64 physAnyAge = activityAgeMs(now, m_lastPhysicalInputMs);
+        const qint64 remoteKeyAge = activityAgeMs(now, m_lastRemoteKeyMs);
+
+        const bool localUnlock = (physKeyAge <= kLocalUnlockWindowMs)
+            || (physAnyAge <= kLocalUnlockWindowMs && remoteKeyAge > kRemoteKeyGraceMs);
+        if (!localUnlock) {
+            qCInfo(KRDP) << "LocalTakeoverMonitor: remote unlock detected (physKeyAgeMs=" << physKeyAge
+                         << "physAnyAgeMs=" << physAnyAge << "remoteKeyAgeMs=" << remoteKeyAge << ") — keeping RDP session(s)";
+            return;
+        }
+
+        qCInfo(KRDP) << "LocalTakeoverMonitor: local unlock detected (physKeyAgeMs=" << physKeyAge
+                     << "physAnyAgeMs=" << physAnyAge << "remoteKeyAgeMs=" << remoteKeyAge
+                     << ") — disconnecting" << m_sessions.size() << "RDP session(s)";
+        s_lastLocalUnlockMs.store(now);
+        m_lastPhysicalKeyMs = 0;
+        m_lastPhysicalInputMs = 0;
+        m_mouseAccum = 0;
+
+        std::vector<QPointer<RdpConnection>> targets;
+        targets.reserve(m_sessions.size());
+        for (auto &entry : m_sessions) {
+            if (entry.kickedFlag) {
+                *entry.kickedFlag = true;
+            }
+            if (!entry.conn.isNull()) {
+                targets.push_back(entry.conn);
+            }
+        }
+        for (auto &conn : targets) {
+            if (!conn.isNull()) {
+                conn->close(RdpConnection::CloseReason::LocalTakeover);
+            }
+        }
+    }
+
+private:
+    struct InputDev {
+        dev_t rdev = 0;
+        int fd = -1;
+        QSocketNotifier *notifier = nullptr;
+    };
+
+    LocalTakeoverMonitor() = default;
+    ~LocalTakeoverMonitor() override
+    {
+        closeInputDevices();
+    }
+
+    void ensureInitialized()
+    {
+        if (m_initialized) {
+            return;
+        }
+        m_initialized = true;
+        QDBusConnection::sessionBus().connect(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("ActiveChanged"),
+            this,
+            SLOT(onScreenSaverActiveChanged(bool)));
+        m_rescanTimer = new QTimer(this);
+        m_rescanTimer->setInterval(kRescanIntervalMs);
+        connect(m_rescanTimer, &QTimer::timeout, this, [this]() {
+            if (!m_sessions.empty()) {
+                scanInputDevices();
+            }
+        });
+    }
+
+    void queryScreenLocked()
+    {
+        QDBusInterface iface(QStringLiteral("org.freedesktop.ScreenSaver"),
+                             QStringLiteral("/ScreenSaver"),
+                             QStringLiteral("org.freedesktop.ScreenSaver"),
+                             QDBusConnection::sessionBus());
+        if (iface.isValid()) {
+            QDBusReply<bool> reply = iface.call(QStringLiteral("GetActive"));
+            if (reply.isValid()) {
+                m_screenLocked = reply.value();
+            }
+        }
+    }
+
+    static bool isRelevantDevice(const QString &evName, int fd)
+    {
+        char nameBuf[256]{};
+        if (ioctl(fd, EVIOCGNAME(sizeof(nameBuf) - 1), nameBuf) < 0) {
+            return false;
+        }
+        const QString devName = QString::fromUtf8(nameBuf);
+
+        // Optional comma-separated lists via env for keyboard remappers (e.g. keyd/kanata) or virtual helpers.
+        const QStringList allowVirtual = parseEnvList("KRDP_INPUT_ALLOW_VIRTUAL");
+        const QStringList ignoreDevices = parseEnvList("KRDP_INPUT_IGNORE_DEVICES");
+
+        for (const QString &pat : ignoreDevices) {
+            if (devName.contains(pat, Qt::CaseInsensitive)) {
+                return false;
+            }
+        }
+
+        bool explicitlyAllowed = false;
+        for (const QString &pat : allowVirtual) {
+            if (devName.contains(pat, Qt::CaseInsensitive)) {
+                explicitlyAllowed = true;
+                break;
+            }
+        }
+
+        if (!explicitlyAllowed) {
+            if (devName.contains(QStringLiteral("Power Button"), Qt::CaseInsensitive) ||
+                devName.contains(QStringLiteral("Sleep Button"), Qt::CaseInsensitive) ||
+                devName.contains(QStringLiteral("Lid Switch"), Qt::CaseInsensitive) ||
+                devName.contains(QStringLiteral("Video Bus"), Qt::CaseInsensitive)) {
+                return false;
+            }
+            char physBuf[256]{};
+            if (ioctl(fd, EVIOCGPHYS(sizeof(physBuf) - 1), physBuf) >= 0) {
+                const QString phys = QString::fromUtf8(physBuf);
+                if (phys == QStringLiteral("ALSA")) {
+                    return false;
+                }
+            }
+            std::error_code ec;
+            const auto sysPath = std::filesystem::path("/sys/class/input") / evName.toStdString() / "device";
+            const auto real = std::filesystem::canonical(sysPath, ec);
+            if (ec || real.string().find("/devices/virtual/") != std::string::npos) {
+                return false;
+            }
+        }
+
+        unsigned long evBits = 0;
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), &evBits) < 0) {
+            return false;
+        }
+        const bool hasKey = (evBits & (1UL << EV_KEY)) != 0;
+        const bool hasRel = (evBits & (1UL << EV_REL)) != 0;
+        return hasKey || hasRel;
+    }
+
+    void scanInputDevices()
+    {
+        QDir dir(QStringLiteral("/dev/input"));
+        const QStringList entries = dir.entryList(QStringList{QStringLiteral("event*")}, QDir::System);
+        for (const QString &evName : entries) {
+            const QString fullPath = dir.absoluteFilePath(evName);
+            struct stat st{};
+            if (stat(fullPath.toLocal8Bit().constData(), &st) != 0) {
+                continue;
+            }
+            bool alreadyOpen = false;
+            for (const auto &d : m_devices) {
+                if (d.rdev == st.st_rdev) {
+                    alreadyOpen = true;
+                    break;
+                }
+            }
+            if (alreadyOpen) {
+                continue;
+            }
+            const int fd = open(fullPath.toLocal8Bit().constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) {
+                if (errno == EACCES && !m_warnedPerm) {
+                    m_warnedPerm = true;
+                    qCWarning(KRDP) << "LocalTakeoverMonitor: no read permission on" << fullPath
+                                    << "(add user to 'input' group or install a udev rule to enable local wake/unlock detection)";
+                }
+                continue;
+            }
+            if (!isRelevantDevice(evName, fd)) {
+                close(fd);
+                continue;
+            }
+            auto *notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
+            connect(notifier, &QSocketNotifier::activated, this, [this, fd]() {
+                onInputReadable(fd);
+            });
+            m_devices.push_back(InputDev{st.st_rdev, fd, notifier});
+        }
+    }
+
+    void closeInputDevices()
+    {
+        for (auto &d : m_devices) {
+            if (d.notifier) {
+                d.notifier->setEnabled(false);
+                delete d.notifier;
+                d.notifier = nullptr;
+            }
+            if (d.fd >= 0) {
+                close(d.fd);
+                d.fd = -1;
+            }
+        }
+        m_devices.clear();
+        m_mouseAccum = 0;
+    }
+
+    void removeDeviceByFd(int fd)
+    {
+        for (auto it = m_devices.begin(); it != m_devices.end(); ++it) {
+            if (it->fd == fd) {
+                if (it->notifier) {
+                    it->notifier->setEnabled(false);
+                    it->notifier->deleteLater();
+                    it->notifier = nullptr;
+                }
+                close(it->fd);
+                it->fd = -1;
+                m_devices.erase(it);
+                break;
+            }
+        }
+    }
+
+    void onInputReadable(int fd)
+    {
+        struct input_event evs[32];
+        bool triggerWakeLock = false;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+        for (;;) {
+            const ssize_t n = read(fd, evs, sizeof(evs));
+            if (n < 0) {
+                if (errno == EAGAIN) {
+                    break;
+                }
+                if (errno == ENODEV) {
+                    removeDeviceByFd(fd);
+                }
+                break;
+            }
+            if (n == 0) {
+                removeDeviceByFd(fd);
+                break;
+            }
+            const size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
+            for (size_t i = 0; i < count; ++i) {
+                const auto &ev = evs[i];
+                if (ev.type == EV_KEY && ev.value == 1) {
+                    m_lastPhysicalInputMs = now;
+                    const bool isMouseBtn = (ev.code >= BTN_MOUSE && ev.code <= BTN_TASK);
+                    if (!isMouseBtn) {
+                        m_lastPhysicalKeyMs = now;
+                    }
+                    triggerWakeLock = true;
+                } else if (ev.type == EV_REL && ev.value != 0) {
+                    if (ev.code == REL_WHEEL || ev.code == REL_HWHEEL) {
+                        m_lastPhysicalInputMs = now;
+                        triggerWakeLock = true;
+                    } else if (ev.code == REL_X || ev.code == REL_Y) {
+                        if (now - m_lastMouseTickMs > kMouseTickResetMs) {
+                            m_mouseAccum = 0;
+                        }
+                        m_lastMouseTickMs = now;
+                        m_mouseAccum += std::abs(int(ev.value));
+                        if (m_mouseAccum >= kMouseWakeDistance) {
+                            m_mouseAccum = 0;
+                            m_lastPhysicalInputMs = now;
+                            triggerWakeLock = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!triggerWakeLock || m_sessions.empty()) {
+            return;
+        }
+        const qint64 minGap = m_screenLocked ? kWakeLockGapLockedMs : kWakeLockGapUnlockedMs;
+        if (now - m_lastWakeLockMs < minGap) {
+            return;
+        }
+        m_lastWakeLockMs = now;
+        const bool isSolo = s_liveSoloSessions.load() > 0;
+        if (!isSolo && m_screenLocked) {
+            return;
+        }
+        const QStringList args = isSolo ? QStringList{QStringLiteral("wake-lock")} : QStringList{QStringLiteral("lock")};
+        const QString helper = resolveDisplayModeHelper();
+        if (helper.isEmpty()) {
+            if (!m_warnedMissingHelper) {
+                m_warnedMissingHelper = true;
+                qCWarning(KRDP) << "LocalTakeoverMonitor: krdp-display-mode not found in PATH or ~/.local/bin (set KRDP_DISPLAY_HELPER)";
+            }
+            return;
+        }
+        if (qgetenv("KRDP_LOCAL_TAKEOVER_DRYRUN") == "1") {
+            qCInfo(KRDP) << "LocalTakeoverMonitor DRYRUN trigger helper=" << helper << "args=" << args;
+            return;
+        }
+        qCInfo(KRDP) << "LocalTakeoverMonitor: local console activity detected — invoking" << args;
+        QProcess::startDetached(helper, args);
+    }
+
+    bool m_initialized = false;
+    bool m_screenLocked = false;
+    bool m_warnedPerm = false;
+    bool m_warnedMissingHelper = false;
+    QTimer *m_rescanTimer = nullptr;
+    std::vector<InputDev> m_devices;
+    std::vector<SessionEntry> m_sessions;
+    qint64 m_lastWakeLockMs = 0;
+    qint64 m_lastPhysicalInputMs = 0;
+    qint64 m_lastPhysicalKeyMs = 0;
+    qint64 m_lastRemoteKeyMs = 0;
+    qint64 m_lastMouseTickMs = 0;
+    int m_mouseAccum = 0;
+};
+
+class KRDP_NO_EXPORT PlasmaScreencastV1Session::Private
+{
+public:
+    Screencasting m_screencasting;
+    ScreencastingStream *request = nullptr;
+    QList<QRect> screens;
+    QRect workspace;
+    QPoint origin;
+    bool loggedFirstRawFrame = false;
+    bool loggedFirstInput = false;
+    bool sessionDeliveredFrames = false;
+    QSize lastClientReqSize;
+    bool ignoreNextClipboardChange = false;
+    FakeInput *remoteInterface = nullptr;
+
+    bool dynamicVirtualMode = false;
+    bool virtualExclusive = false;
+    bool soloApplied = false;
+    bool kickedByLocalUnlock = false;
+    int virtualSeq = 0;
+    QString activeVirtualName;
+    QList<ScreencastingStream *> multiVirtualStreams;
+    QStringList multiVirtualNames;
+    int multiPendingCreate = 0;
+    QSize activeVirtualLogical;
+    qreal activeVirtualDpr = 1.0;
+    uint32_t clientOsMajor = 0;
+    QPointer<VideoStream> videoStream;
+    QPointer<RdpConnection> rdpConn;
+    QTimer *resizeDebounce = nullptr;
+    QSize pendingResizePhys;
+    uint32_t pendingDesktopScale = 0;
+    uint32_t pendingDeviceScale = 0;
+
+    static std::pair<QSize, qreal> computeVirtualParams(uint32_t rawW, uint32_t rawH,
+                                                        uint32_t desktopScale, uint32_t deviceScale,
+                                                        uint32_t osMajor)
+    {
+        int physW = std::clamp<int>(rawW ? int(rawW) : 1280, 360, 4096);
+        int physH = std::clamp<int>(rawH ? int(rawH) : 720, 360, 4096);
+        physW &= ~1;
+        physH &= ~1;
+
+        const bool isPhoneLike = (osMajor == OSMAJORTYPE_ANDROID) || (physH > physW && physW <= 1440);
+        if (isPhoneLike) {
+            // Optional HiDPI phone rendering: KRDP_PHONE_TARGET_WIDTH sets logical short side (default 704 px, >=600)
+            // and KRDP_PHONE_SCALE sets KWin DPR (default 1.0; e.g. 1.5 renders 900x1904 @ 1.5 = sharp 600x1269 logical!).
+            int targetLogicalShort = 704;
+            const QByteArray envW = qgetenv("KRDP_PHONE_TARGET_WIDTH");
+            if (!envW.isEmpty()) {
+                bool ok = false;
+                const int v = envW.toInt(&ok);
+                if (ok && v >= 560 && v <= 1280) targetLogicalShort = v;
+            }
+            qreal phoneDpr = 1.0;
+            const QByteArray envS = qgetenv("KRDP_PHONE_SCALE");
+            if (!envS.isEmpty()) {
+                bool ok = false;
+                const qreal s = envS.toDouble(&ok);
+                if (ok && s >= 1.0 && s <= 3.0) phoneDpr = s;
+            }
+            const int targetPhysShort = int(std::lround(targetLogicalShort * phoneDpr));
+            const int shortSide = std::min(physW, physH);
+            if (shortSide > targetPhysShort) {
+                const double ratio = double(targetPhysShort) / double(shortSide);
+                int outW = std::max(560, int(std::lround(physW * ratio))) & ~1;
+                int outH = std::max(560, int(std::lround(physH * ratio))) & ~1;
+                return {QSize(outW, outH), phoneDpr};
+            }
+            return {QSize(physW, physH), phoneDpr};
+        }
+
+        qreal dpr = 1.0;
+        if (desktopScale > 100 && desktopScale <= 500) {
+            dpr = desktopScale / 100.0;
+        } else if (deviceScale > 100 && deviceScale <= 500) {
+            dpr = deviceScale / 100.0;
+        }
+        while (dpr > 1.0 && (physW / dpr < 800.0 || physH / dpr < 600.0)) {
+            dpr = std::max(1.0, dpr - 0.25);
+        }
+        return {QSize(physW, physH), dpr};
+    }
+
+    static bool isKrdpScreen(const QScreen *screen)
+    {
+        return screen && screen->name().contains(QStringLiteral("KRDP"), Qt::CaseInsensitive);
+    }
+
+    QScreen *findVirtualScreen() const
+    {
+        const auto all = qGuiApp->screens();
+        if (all.isEmpty()) return nullptr;
+        if (!activeVirtualName.isEmpty()) {
+            for (auto *s : all) {
+                if (s->name().contains(activeVirtualName, Qt::CaseInsensitive)) {
+                    return s;
+                }
+            }
+        }
+        // Match KRdp virtual outputs by name so VM displays like QEMU "Virtual-1" are never mistaken for ours.
+        for (auto *s : all) {
+            if (isKrdpScreen(s)) {
+                return s;
+            }
+        }
+        return nullptr;
+    }
+
+    static int runDisplayHelper(const QStringList &args, int timeoutMs = 6000)
+    {
+        const QString helper = resolveDisplayModeHelper();
+        if (helper.isEmpty()) {
+            static std::atomic<bool> s_warnedMissing{false};
+            if (!s_warnedMissing.exchange(true)) {
+                qCWarning(KRDP) << "krdp-display-mode helper not found in PATH or ~/.local/bin (set KRDP_DISPLAY_HELPER); skipping" << args;
+            }
+            return -1;
+        }
+        QProcess proc;
+        proc.start(helper, args);
+        if (!proc.waitForFinished(timeoutMs)) {
+            qCWarning(KRDP) << "Display helper timeout:" << helper << args;
+            proc.kill();
+            proc.waitForFinished(1000);
+            return -1;
+        }
+        const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+        const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        if (proc.exitCode() != 0) {
+            qCWarning(KRDP) << "Display helper failed:" << args << "rc=" << proc.exitCode() << err << out;
+        } else {
+            qCInfo(KRDP) << "Display helper OK:" << args << out;
+        }
+        return proc.exitCode();
+    }
+};
+
+
+static std::mutex s_inhibitMutex;
+static uint32_t s_inhibitCookie = 0;
+
+static void acquirePowerInhibit()
+{
+    if (qgetenv("KRDP_INHIBIT_IDLE") == "0") {
+        return;
+    }
+    std::lock_guard lock(s_inhibitMutex);
+    if (s_inhibitCookie != 0) {
+        return;
+    }
+    QDBusInterface iface(QStringLiteral("org.freedesktop.PowerManagement.Inhibit"),
+                         QStringLiteral("/org/freedesktop/PowerManagement/Inhibit"),
+                         QStringLiteral("org.freedesktop.PowerManagement.Inhibit"),
+                         QDBusConnection::sessionBus());
+    if (!iface.isValid()) {
+        return;
+    }
+    QDBusReply<uint32_t> reply = iface.call(QStringLiteral("Inhibit"),
+                                            QStringLiteral("Enhanced KRdp"),
+                                            QStringLiteral("Active remote desktop session"));
+    if (reply.isValid() && reply.value() != 0) {
+        s_inhibitCookie = reply.value();
+        qCInfo(KRDP) << "PowerManagement idle/dimming inhibited cookie=" << s_inhibitCookie;
+    }
+}
+
+static void releasePowerInhibit()
+{
+    std::lock_guard lock(s_inhibitMutex);
+    if (s_inhibitCookie == 0) {
+        return;
+    }
+    const uint32_t cookie = s_inhibitCookie;
+    s_inhibitCookie = 0;
+    QDBusInterface iface(QStringLiteral("org.freedesktop.PowerManagement.Inhibit"),
+                         QStringLiteral("/org/freedesktop/PowerManagement/Inhibit"),
+                         QStringLiteral("org.freedesktop.PowerManagement.Inhibit"),
+                         QDBusConnection::sessionBus());
+    if (iface.isValid()) {
+        iface.call(QStringLiteral("UnInhibit"), cookie);
+        qCInfo(KRDP) << "PowerManagement idle/dimming inhibit released cookie=" << cookie;
+    }
+}
+
+PlasmaScreencastV1Session::PlasmaScreencastV1Session()
+    : AbstractSession()
+    , d(std::make_unique<Private>())
+{
+    if (s_liveSessions.fetch_add(1) == 0) {
+        acquirePowerInhibit();
+    }
+    d->remoteInterface = new FakeInput();
+    connect(KSystemClipboard::instance(), &KSystemClipboard::changed, this, [this](QClipboard::Mode mode) {
+        if (mode != QClipboard::Clipboard) {
+            return;
+        }
+        if (d->ignoreNextClipboardChange) {
+            d->ignoreNextClipboardChange = false;
+            return;
+        }
+        auto data = KSystemClipboard::instance()->mimeData(mode);
+        if (!data) {
+            return;
+        }
+        auto newData = new QMimeData();
+        const auto formats = data->formats();
+        for (const auto &format : formats) {
+            newData->setData(format, data->data(format));
+        }
+        Q_EMIT clipboardDataChanged(newData);
+    });
+}
+
+PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
+{
+    LocalTakeoverMonitor::instance().unregisterSession(this);
+    if (d->resizeDebounce) {
+        d->resizeDebounce->stop();
+    }
+    if (d->remoteInterface && d->remoteInterface->isActive()) {
+        for (auto keycode : {KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA}) {
+            d->remoteInterface->keyboard_key(keycode, 0);
+        }
+    }
+    const int remainingSessions = std::max(0, s_liveSessions.fetch_sub(1) - 1);
+    const bool recentLocalUnlock = (QDateTime::currentMSecsSinceEpoch() - s_lastLocalUnlockMs.load()) < 5000;
+    const bool lockOnDisconnect = (qgetenv("KRDP_LOCK_ON_DISCONNECT") == "1") && d->sessionDeliveredFrames && (remainingSessions == 0) && !d->kickedByLocalUnlock && !recentLocalUnlock;
+    if (d->soloApplied) {
+        d->soloApplied = false;
+        const int remainingSolo = std::max(0, s_liveSoloSessions.fetch_sub(1) - 1);
+        if (remainingSolo == 0) {
+            // Lock (if requested) and restore physical monitors (waiting until KWin brings them online)
+            // BEFORE destroying the virtual output so Wayland/Electron apps never hit 0 outputs!
+            QStringList args{QStringLiteral("restore")};
+            if (lockOnDisconnect) args.append(QStringLiteral("--lock"));
+            d->runDisplayHelper(args, 20000);
+        } else {
+            qCInfo(KRDP) << "Skipping display restore on disconnect: another solo session is already active";
+        }
+    } else if (lockOnDisconnect) {
+        d->runDisplayHelper({QStringLiteral("lock")}, 5000);
+    }
+    if (remainingSessions == 0) {
+        releasePowerInhibit();
+    }
+    resetRawStream();
+    if (d->request) {
+        delete d->request;
+        d->request = nullptr;
+    }
+    for (auto *vs : d->multiVirtualStreams) {
+        delete vs;
+    }
+    d->multiVirtualStreams.clear();
+    qCDebug(KRDP) << "Closing Plasma Remote Session";
+}
+
+void PlasmaScreencastV1Session::start()
+{
+    auto *vs = qobject_cast<VideoStream *>(primaryRequester());
+    d->videoStream = vs;
+    d->rdpConn = vs ? vs->connection() : nullptr;
+    if (d->rdpConn) {
+        LocalTakeoverMonitor::instance().registerSession(this, d->rdpConn, &d->kickedByLocalUnlock);
+        connect(d->rdpConn, &RdpConnection::touchEvent, this, [this](uint32_t contactId, int action, const QPointF &pos) {
+            if (!streamingEnabled() || !d->remoteInterface || !d->remoteInterface->isActive()) return;
+            if (action == 0) {
+                LocalTakeoverMonitor::instance().noteRemoteInput(false);
+            }
+            if (action == 4) {
+                d->remoteInterface->touch_frame();
+                return;
+            }
+            if (action == 3) {
+                d->remoteInterface->touch_cancel();
+                return;
+            }
+            if (action == 2) {
+                d->remoteInterface->touch_up(contactId);
+                return;
+            }
+            if (size().isEmpty() || logicalSize().isEmpty()) return;
+            const double x = std::clamp(pos.x() * logicalSize().width() / size().width(), 0., double(logicalSize().width() - 1));
+            const double y = std::clamp(pos.y() * logicalSize().height() / size().height(), 0., double(logicalSize().height() - 1));
+            if (!d->loggedFirstInput) {
+                d->loggedFirstInput = true;
+                qCInfo(KRDP) << "First RDPEI touch action=" << action << "raw=" << pos << "mapped=" << QPointF(d->origin.x() + x, d->origin.y() + y)
+                             << "size=" << size() << "logical=" << logicalSize() << "origin=" << d->origin;
+            }
+            if (action == 0) {
+                d->remoteInterface->touch_down(contactId, wl_fixed_from_double(d->origin.x() + x), wl_fixed_from_double(d->origin.y() + y));
+            } else if (action == 1) {
+                d->remoteInterface->touch_motion(contactId, wl_fixed_from_double(d->origin.x() + x), wl_fixed_from_double(d->origin.y() + y));
+            }
+        });
+    }
+
+    auto startVirtualStream = [this](const QSize &logicalSize, qreal dpr, bool isResize) {
+        const QString vmName = QStringLiteral("KRDP-%1").arg(++d->virtualSeq);
+        qCInfo(KRDP) << (isResize ? "Resizing" : "Creating") << "virtual monitor" << vmName
+                     << "logical=" << logicalSize << "dpr=" << dpr;
+        ScreencastingStream *oldReq = d->request;
+        ScreencastingStream *newReq = d->m_screencasting.createVirtualMonitorStream(vmName, logicalSize, dpr, Screencasting::Metadata);
+        if (!newReq) {
+            qCWarning(KRDP) << "createVirtualMonitorStream returned null";
+            if (!isResize) Q_EMIT error();
+            return;
+        }
+        d->activeVirtualName = vmName;
+        d->activeVirtualLogical = logicalSize;
+        d->activeVirtualDpr = dpr;
+        d->request = newReq;
+
+        connect(newReq, &ScreencastingStream::failed, this, [this, isResize, newReq](const QString &msg) {
+            qCWarning(KRDP) << "Virtual monitor stream failed:" << msg;
+            if (!isResize && d->request == newReq) {
+                Q_EMIT error();
+            }
+        });
+
+        connect(newReq, &ScreencastingStream::created, this, [this, vmName, logicalSize, isResize, newReq, oldReq](uint nodeId) {
+            if (d->request != newReq) {
+                newReq->deleteLater();
+                return;
+            }
+            qCInfo(KRDP) << "Virtual monitor stream created:" << vmName << "nodeId=" << nodeId << "reqSize=" << newReq->size();
+            d->loggedFirstRawFrame = false;
+            setLogicalSize(logicalSize);
+            if (auto *vscr = d->findVirtualScreen()) {
+                d->origin = vscr->geometry().topLeft();
+                setLogicalSize(vscr->geometry().size());
+            } else {
+                d->origin = QPoint(0, 0);
+            }
+
+            resetRawStream();
+            auto *raw = rawStream();
+            connect(raw, &PipeWireSourceStream::frameReceived, this, [this, vmName](const PipeWireFrame &frame) {
+                if (frame.cursor) {
+                    Q_EMIT cursorUpdate(*frame.cursor);
+                }
+                if (!streamingEnabled()) {
+                    return;
+                }
+                auto captured = buildVideoFrameFromPipeWire(frame);
+                if (!captured) {
+                    return;
+                }
+                VideoFrame out = std::move(*captured);
+
+                auto *vscr = d->findVirtualScreen();
+                if (vscr) {
+                    d->origin = vscr->geometry().topLeft();
+                    setLogicalSize(vscr->geometry().size());
+                }
+                if (!d->loggedFirstRawFrame) {
+                    d->loggedFirstRawFrame = true;
+                    d->sessionDeliveredFrames = true;
+                    const qreal scrDpr = vscr ? vscr->devicePixelRatio() : 0.0;
+                    qCInfo(KRDP) << "Live Virtual PipeWire frame" << vmName << out.raw.size() << out.raw.format()
+                                 << "origin=" << d->origin << "logical=" << this->logicalSize() << "scrDpr=" << scrDpr;
+                    const QString scaleStr = QString::number(d->activeVirtualDpr, 'f', 2);
+                    if (d->virtualExclusive && !d->soloApplied) {
+                        d->soloApplied = true;
+                        s_liveSoloSessions.fetch_add(1);
+                        QTimer::singleShot(0, this, [this, vmName, scaleStr]() {
+                            if (!d->soloApplied) {
+                                return;
+                            }
+                            const int rc = d->runDisplayHelper({QStringLiteral("solo"), vmName, scaleStr}, 6000);
+                            if (rc != 0) {
+                                d->soloApplied = false;
+                                s_liveSoloSessions.fetch_sub(1);
+                            }
+                        });
+                    } else {
+                        QTimer::singleShot(0, this, [this, vmName, scaleStr]() {
+                            d->runDisplayHelper({QStringLiteral("scale"), vmName, scaleStr}, 4000);
+                        });
+                    }
+                }
+                out.size = out.raw.size();
+                out.screens = {QRect(0, 0, out.raw.width(), out.raw.height())};
+                setSize(out.raw.size());
+                Q_EMIT frameReceived(out);
+            });
+
+            if (!raw->createStream(nodeId, 0)) {
+                qCWarning(KRDP) << "PipeWire virtual source failed" << raw->error();
+                if (!isResize) Q_EMIT error();
+                return;
+            }
+            if (isResize && d->videoStream) {
+                d->videoStream->reset();
+            }
+            setStarted(true);
+            if (oldReq && oldReq != newReq) {
+                // Delete old virtual monitor AFTER new one is live so KWin never hits 0 outputs
+                QTimer::singleShot(600, oldReq, &QObject::deleteLater);
+            }
+        });
+    };
+
+    if (!virtualMonitor() && activeStream() < 0 && d->rdpConn && qEnvironmentVariableIsSet("KRDP_SINGLE_CLIENT_VIRTUAL")) {
+        auto *settings = d->rdpConn->rdpPeerContext() ? d->rdpConn->rdpPeerContext()->settings : nullptr;
+        const uint32_t monCount = settings ? freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) : 0;
+        const bool multiVirtualEnabled = (qgetenv("KRDP_MULTI_VIRTUAL") != "0");
+        if (monCount == 2 && multiVirtualEnabled) {
+            auto *defs = static_cast<const rdpMonitor *>(freerdp_settings_get_pointer(settings, FreeRDP_MonitorDefArray));
+            if (defs) {
+                struct MonSpec {
+                    int x, y, w, h;
+                    bool primary;
+                    qreal dpr;
+                    QString name;
+                };
+                QList<MonSpec> specs;
+                const uint32_t globalScale = freerdp_settings_get_uint32(settings, FreeRDP_DesktopScaleFactor);
+                for (uint32_t i = 0; i < monCount; ++i) {
+                    const auto &m = defs[i];
+                    if (m.width < 200 || m.height < 200 || m.width > 8192 || m.height > 8192) {
+                        specs.clear();
+                        break;
+                    }
+                    uint32_t sf = m.attributes.desktopScaleFactor;
+                    if (sf < 100 || sf > 500) {
+                        sf = (globalScale >= 100 && globalScale <= 500) ? globalScale : 100;
+                    }
+                    qreal dpr = sf / 100.0;
+                    while (dpr > 1.0 && (m.width / dpr < 800.0 || m.height / dpr < 600.0)) {
+                        dpr = std::max(1.0, dpr - 0.25);
+                    }
+                    specs.append(MonSpec{m.x, m.y, m.width & ~1, m.height & ~1, m.is_primary != 0, dpr, QString()});
+                }
+                if (specs.size() == 2) {
+                    // Match spatial left-to-right order so cursor/windows cross the seam naturally
+                    std::sort(specs.begin(), specs.end(), [](const MonSpec &a, const MonSpec &b) {
+                        return a.x != b.x ? a.x < b.x : a.y < b.y;
+                    });
+                    d->virtualExclusive = (qgetenv("KRDP_VIRTUAL_EXCLUSIVE") == "1");
+                    d->multiPendingCreate = specs.size();
+
+                    if (d->virtualExclusive) {
+                        d->runDisplayHelper({QStringLiteral("save-state")}, 6000);
+                    }
+
+                    QJsonArray specArr;
+                    int estX = 0;
+                    for (int i = 0; i < specs.size(); ++i) {
+                        const QString vmName = QStringLiteral("KRDP-%1").arg(++d->virtualSeq);
+                        specs[i].name = vmName;
+                        d->multiVirtualNames.append(vmName);
+                        const int estW = std::max(1, int(std::lround(specs[i].w / specs[i].dpr)));
+                        QJsonObject obj;
+                        obj[QStringLiteral("hint")] = vmName;
+                        obj[QStringLiteral("scale")] = QString::number(specs[i].dpr, 'f', 2);
+                        obj[QStringLiteral("pos")] = QStringLiteral("%1,0").arg(estX);
+                        obj[QStringLiteral("priority")] = specs[i].primary ? 1 : (i + 2);
+                        obj[QStringLiteral("row_y")] = 0;
+                        obj[QStringLiteral("est_w")] = estW;
+                        specArr.append(obj);
+                        estX += estW;
+                        qCInfo(KRDP) << "Creating client-driven virtual monitor" << vmName
+                                     << "phys=" << QSize(specs[i].w, specs[i].h)
+                                     << "dpr=" << specs[i].dpr << "primary=" << specs[i].primary;
+                    }
+                    const QString specJson = QString::fromUtf8(QJsonDocument(specArr).toJson(QJsonDocument::Compact));
+
+                    // Refresh virtual screen geometries after KScreen applies scale/positions and disables physical outputs
+                    auto refreshVirtualScreens = [this]() -> bool {
+                        QList<QRect> vscreens;
+                        QRect workspace;
+                        for (auto *screen : qGuiApp->screens()) {
+                            if (!d->isKrdpScreen(screen)) {
+                                continue;
+                            }
+                            const QRect geometry = screen->geometry();
+                            if (geometry.isEmpty()) {
+                                continue;
+                            }
+                            vscreens.append(geometry);
+                            workspace |= geometry;
+                        }
+                        if (vscreens.size() != d->multiVirtualNames.size() || workspace.isEmpty()) {
+                            return false;
+                        }
+                        d->screens = vscreens;
+                        d->workspace = workspace;
+                        d->origin = workspace.topLeft();
+                        setLogicalSize(workspace.size());
+                        setSize(workspace.size());
+                        return true;
+                    };
+
+                    // Wait until KWin finishes disabling physical outputs so createWorkspaceStream()
+                    // allocates its PipeWire buffer strictly for the client's virtual monitors.
+                    auto beginWorkspaceStream = [this, refreshVirtualScreens]() {
+                        refreshVirtualScreens();
+                        d->request = d->m_screencasting.createWorkspaceStream(Screencasting::Metadata);
+                        if (!d->request) {
+                            Q_EMIT error();
+                            return;
+                        }
+                        connect(d->request, &ScreencastingStream::failed, this, &PlasmaScreencastV1Session::error);
+                        connect(d->request, &ScreencastingStream::created, this, [this, refreshVirtualScreens](uint nodeId) {
+                            refreshVirtualScreens();
+                            auto *raw = rawStream();
+                            connect(raw, &PipeWireSourceStream::frameReceived, this, [this, refreshVirtualScreens](const PipeWireFrame &frame) {
+                                if (frame.cursor) {
+                                    Q_EMIT cursorUpdate(*frame.cursor);
+                                }
+                                if (!streamingEnabled()) {
+                                    return;
+                                }
+                                auto captured = buildVideoFrameFromPipeWire(frame);
+                                if (!captured) {
+                                    return;
+                                }
+                                VideoFrame out = std::move(*captured);
+
+                                if (!d->loggedFirstRawFrame || d->screens.size() != d->multiVirtualNames.size()) {
+                                    refreshVirtualScreens();
+                                }
+                                if (d->screens.size() != d->multiVirtualNames.size()) {
+                                    return;
+                                }
+                                if (!d->loggedFirstRawFrame) {
+                                    d->loggedFirstRawFrame = true;
+                                    d->sessionDeliveredFrames = true;
+                                    qCInfo(KRDP) << "Live Multi-Virtual PipeWire frame" << out.raw.size() << out.raw.format()
+                                                 << "workspace" << d->workspace << "screens" << d->screens;
+                                }
+                                out.size = out.raw.size();
+                                out.screens = d->screens;
+                                setSize(logicalSize());
+                                Q_EMIT frameReceived(out);
+                            });
+                            if (!raw->createStream(nodeId, 0)) {
+                                qCWarning(KRDP) << "PipeWire multi-virtual source failed" << raw->error();
+                                Q_EMIT error();
+                                return;
+                            }
+                            setStarted(true);
+                        });
+                    };
+
+                    auto startMultiCapture = [this, specJson, beginWorkspaceStream]() {
+                        QStringList helperArgs{QStringLiteral("solo-multi"), specJson};
+                        if (!d->virtualExclusive) {
+                            helperArgs.append(QStringLiteral("--no-exclusive"));
+                        } else {
+                            helperArgs.append(QStringLiteral("--skip-save"));
+                        }
+                        if (d->virtualExclusive) {
+                            d->soloApplied = true;
+                            s_liveSoloSessions.fetch_add(1);
+                        }
+                        const int rc = d->runDisplayHelper(helperArgs, 10000);
+                        if (rc != 0 && d->virtualExclusive && d->soloApplied) {
+                            d->soloApplied = false;
+                            s_liveSoloSessions.fetch_sub(1);
+                            Q_EMIT error();
+                            return;
+                        }
+
+                        auto *waitTimer = new QTimer(this);
+                        auto attempts = std::make_shared<int>(0);
+                        waitTimer->setInterval(120);
+                        connect(waitTimer, &QTimer::timeout, this, [this, waitTimer, attempts, beginWorkspaceStream]() {
+                            ++(*attempts);
+                            bool hasPhysical = false;
+                            int virtualCount = 0;
+                            for (auto *screen : qGuiApp->screens()) {
+                                if (d->isKrdpScreen(screen)) {
+                                    ++virtualCount;
+                                } else {
+                                    hasPhysical = true;
+                                }
+                            }
+                            const bool settled = (virtualCount == d->multiVirtualNames.size()) && (!d->virtualExclusive || !hasPhysical);
+                            if (!settled && *attempts < 25) {
+                                return;
+                            }
+                            waitTimer->stop();
+                            waitTimer->deleteLater();
+                            qCInfo(KRDP) << "Multi-virtual layout settled=" << settled << "attempts=" << *attempts
+                                         << "virtualCount=" << virtualCount << "hasPhysical=" << hasPhysical;
+                            // Give KWin 1 extra compositor tick after output removal before creating workspace stream.
+                            QTimer::singleShot(250, this, beginWorkspaceStream);
+                        });
+                        waitTimer->start();
+                    };
+
+                    for (const auto &sp : specs) {
+                        auto *vs = d->m_screencasting.createVirtualMonitorStream(sp.name, QSize(sp.w, sp.h), sp.dpr, Screencasting::Metadata);
+                        if (!vs) {
+                            qCWarning(KRDP) << "createVirtualMonitorStream failed for" << sp.name;
+                            Q_EMIT error();
+                            return;
+                        }
+                        d->multiVirtualStreams.append(vs);
+                        connect(vs, &ScreencastingStream::failed, this, [this](const QString &msg) {
+                            qCWarning(KRDP) << "Multi-virtual monitor failed:" << msg;
+                            Q_EMIT error();
+                        });
+                        connect(vs, &ScreencastingStream::created, this, [this, startMultiCapture, name = sp.name](uint nodeId) {
+                            qCInfo(KRDP) << "Multi-virtual monitor ready:" << name << "nodeId=" << nodeId;
+                            if (--d->multiPendingCreate == 0) {
+                                QTimer::singleShot(150, this, startMultiCapture);
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        if (monCount <= 1) {
+            d->dynamicVirtualMode = true;
+            d->virtualExclusive = (qgetenv("KRDP_VIRTUAL_EXCLUSIVE") == "1");
+            const uint32_t deskW = settings ? freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) : 1280;
+            const uint32_t deskH = settings ? freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) : 720;
+            const uint32_t dScale = settings ? freerdp_settings_get_uint32(settings, FreeRDP_DesktopScaleFactor) : 0;
+            const uint32_t devScale = settings ? freerdp_settings_get_uint32(settings, FreeRDP_DeviceScaleFactor) : 0;
+            d->clientOsMajor = settings ? freerdp_settings_get_uint32(settings, FreeRDP_OsMajorType) : 0;
+            d->lastClientReqSize = QSize(int(deskW), int(deskH));
+            const auto [logicalSize, dpr] = d->computeVirtualParams(deskW, deskH, dScale, devScale, d->clientOsMajor);
+
+            if (d->virtualExclusive) {
+                d->runDisplayHelper({QStringLiteral("save-state")}, 6000);
+            }
+
+            d->resizeDebounce = new QTimer(this);
+            d->resizeDebounce->setSingleShot(true);
+            d->resizeDebounce->setInterval(300);
+            connect(d->resizeDebounce, &QTimer::timeout, this, [this, startVirtualStream]() {
+                if (!d->dynamicVirtualMode || d->pendingResizePhys.isEmpty()) return;
+                const auto [newLog, newDpr] = d->computeVirtualParams(
+                    uint32_t(d->pendingResizePhys.width()), uint32_t(d->pendingResizePhys.height()),
+                    d->pendingDesktopScale, d->pendingDeviceScale, d->clientOsMajor);
+                if (std::abs(d->pendingResizePhys.width() - d->lastClientReqSize.width()) <= 4 &&
+                    std::abs(d->pendingResizePhys.height() - d->lastClientReqSize.height()) <= 4) {
+                    return;
+                }
+                d->lastClientReqSize = d->pendingResizePhys;
+                if (std::abs(newLog.width() - d->activeVirtualLogical.width()) <= 4 &&
+                    std::abs(newLog.height() - d->activeVirtualLogical.height()) <= 4 &&
+                    std::abs(newDpr - d->activeVirtualDpr) < 0.05) {
+                    return;
+                }
+                startVirtualStream(newLog, newDpr, true);
+            });
+
+            connect(d->rdpConn, &RdpConnection::displayLayoutChanged, this, [this](const QSize &physSize, uint32_t dScale, uint32_t devScale) {
+                d->pendingResizePhys = physSize;
+                d->pendingDesktopScale = dScale;
+                d->pendingDeviceScale = devScale;
+                if (d->resizeDebounce) {
+                    d->resizeDebounce->start();
+                }
+            });
+
+            startVirtualStream(logicalSize, dpr, false);
+            return;
+        }
+    }
+
+    if (auto vm = virtualMonitor()) {
+        if (qEnvironmentVariableIsSet("KRDP_DESKTOP_VIDEO")) {
+            startVirtualStream(vm->size, vm->dpr, false);
+            return;
+        }
+        d->request = d->m_screencasting.createVirtualMonitorStream(vm->name, vm->size, vm->dpr, Screencasting::Metadata);
+    } else if (activeStream() < 0) {
+        const auto screens = qGuiApp->screens();
+        QRect workspace;
+        d->screens.clear();
+        for (auto *screen : screens) {
+            workspace |= screen->geometry();
+            if (screen == qGuiApp->primaryScreen())
+                d->screens.prepend(screen->geometry());
+            else
+                d->screens.append(screen->geometry());
+        }
+        d->workspace = workspace;
+        d->origin = workspace.topLeft();
+        d->request = d->m_screencasting.createWorkspaceStream(Screencasting::Metadata);
+    } else if (activeStream() < qGuiApp->screens().size()) {
+        auto *screen = qGuiApp->screens().at(activeStream());
+        d->origin = screen->geometry().topLeft();
+        d->request = d->m_screencasting.createRegionStream(screen->geometry(), 1, Screencasting::Metadata);
+    }
+    if (!d->request) {
+        Q_EMIT error();
+        return;
+    }
+    connect(d->request, &ScreencastingStream::failed, this, &PlasmaScreencastV1Session::error);
+    connect(d->request, &ScreencastingStream::created, this, [this](uint nodeId) {
+        qCDebug(KRDP) << "Started Plasma session";
+
+        setLogicalSize(d->request->size());
+        if (qEnvironmentVariableIsSet("KRDP_DESKTOP_VIDEO") && !d->screens.isEmpty()) {
+            if (!d->workspace.isEmpty()) {
+                setLogicalSize(d->workspace.size());
+                setSize(d->workspace.size());
+            }
+            auto *raw = rawStream();
+            connect(raw, &PipeWireSourceStream::frameReceived, this, [this](const PipeWireFrame &frame) {
+                if (frame.cursor) {
+                    Q_EMIT cursorUpdate(*frame.cursor);
+                }
+                if (!streamingEnabled()) {
+                    return;
+                }
+                if (!frame.dataFrame) {
+                    if (!d->loggedFirstRawFrame) {
+                        qCWarning(KRDP) << "PipeWire frame arrived without dataFrame (dmabuf=" << frame.dmabuf.has_value() << ")";
+                    }
+                    return;
+                }
+                auto captured = buildVideoFrameFromPipeWire(frame);
+                if (!captured) {
+                    return;
+                }
+                VideoFrame out = std::move(*captured);
+
+                if (!d->loggedFirstRawFrame) {
+                    d->loggedFirstRawFrame = true;
+                    d->sessionDeliveredFrames = true;
+                    qCInfo(KRDP) << "Live PipeWire frame" << out.raw.size() << out.raw.format() << "workspace" << d->workspace << "screens" << d->screens;
+                }
+                out.size = out.raw.size();
+                out.screens = d->screens;
+                setSize(logicalSize());
+                Q_EMIT frameReceived(out);
+            });
+            if (!raw->createStream(nodeId,0)) {
+                qCWarning(KRDP) << "PipeWire source failed" << raw->error();
+                Q_EMIT error();
+                return;
+            }
+            setStarted(true);
+            return;
+        }
+        auto encodedStream = stream();
+        encodedStream->setNodeId(nodeId);
+        encodedStream->setEncodingPreference(PipeWireBaseEncodedStream::EncodingPreference::Speed);
+        encodedStream->setColorRange(PipeWireBaseEncodedStream::ColorRange::Full);
+        encodedStream->setEncoder(PipeWireEncodedStream::H264Baseline);
+        connect(encodedStream, &PipeWireEncodedStream::newPacket, this, &PlasmaScreencastV1Session::onPacketReceived);
+        connect(encodedStream, &PipeWireEncodedStream::sizeChanged, this, &PlasmaScreencastV1Session::setSize);
+        connect(encodedStream, &PipeWireEncodedStream::cursorChanged, this, &PlasmaScreencastV1Session::cursorUpdate);
+        setStarted(true);
+    });
+}
+
+void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
+{
+    if (!streamingEnabled()) {
+        return;
+    }
+
+    const auto movePointer = [this](QPointF pos) {
+        if (size().isEmpty() || logicalSize().isEmpty()) return;
+        const double x = std::clamp(pos.x()*logicalSize().width()/size().width(),0.,double(logicalSize().width()-1));
+        const double y = std::clamp(pos.y()*logicalSize().height()/size().height(),0.,double(logicalSize().height()-1));
+        if (!d->loggedFirstInput) {
+            d->loggedFirstInput = true;
+            qCInfo(KRDP) << "First pointer input raw=" << pos << "mapped=" << QPointF(d->origin.x() + x, d->origin.y() + y)
+                         << "size=" << size() << "logical=" << logicalSize() << "origin=" << d->origin << "fiActive=" << d->remoteInterface->isActive();
+        }
+        d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(d->origin.x()+x),wl_fixed_from_double(d->origin.y()+y));
+    };
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonRelease: {
+        auto me = std::static_pointer_cast<QMouseEvent>(event);
+        movePointer(me->position());
+        int button = 0;
+        if (me->button() == Qt::LeftButton) {
+            button = BTN_LEFT;
+        } else if (me->button() == Qt::MiddleButton) {
+            button = BTN_MIDDLE;
+        } else if (me->button() == Qt::RightButton) {
+            button = BTN_RIGHT;
+        } else {
+            qCWarning(KRDP) << "Unsupported mouse button" << me->button();
+            return;
+        }
+        uint state = me->type() == QEvent::MouseButtonPress ? 1 : 0;
+        if (state) {
+            LocalTakeoverMonitor::instance().noteRemoteInput(false);
+        }
+        d->remoteInterface->button(button, state);
+        break;
+    }
+    case QEvent::MouseMove: {
+        auto me = std::static_pointer_cast<QMouseEvent>(event);
+        movePointer(me->position());
+        break;
+    }
+    case QEvent::Wheel: {
+        auto we = std::static_pointer_cast<QWheelEvent>(event);
+        movePointer(we->position());
+        auto delta = we->pixelDelta();
+        // pixelDelta contains the scroll value already converted to
+        // degrees by InputHandler, preserving sub-notch precision
+        // from clients that send high-resolution wheel values
+        // (e.g. Microsoft Remote Desktop).
+        if (delta.y() != 0) {
+            d->remoteInterface->axis(WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta.y()));
+        }
+        if (delta.x() != 0) {
+            d->remoteInterface->axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(delta.x()));
+        }
+        break;
+    }
+    case QEvent::KeyPress:
+    case QEvent::KeyRelease: {
+        auto ke = std::static_pointer_cast<QKeyEvent>(event);
+        auto state = ke->type() == QEvent::KeyPress ? 1 : 0;
+        if (state) {
+            LocalTakeoverMonitor::instance().noteRemoteInput(true);
+        }
+
+        if (ke->nativeScanCode()) {
+            d->remoteInterface->keyboard_key(ke->nativeScanCode(), state);
+        } else {
+            auto keycode = Xkb::self()->keycodeFromKeysym(ke->nativeVirtualKey());
+            if (!keycode) {
+                qCWarning(KRDP) << "Failed to convert keysym into keycode" << ke->nativeVirtualKey();
+                return;
+            }
+            if (keycode->switchLayout && state) {
+                QDBusInterface kb(QStringLiteral("org.kde.keyboard"),
+                                  QStringLiteral("/Layouts"),
+                                  QStringLiteral("org.kde.KeyboardLayouts"),
+                                  QDBusConnection::sessionBus());
+                if (kb.isValid()) {
+                    kb.call(QStringLiteral("setLayout"), keycode->layout);
+                    Xkb::self()->setEffectiveLayout(keycode->layout);
+                }
+            }
+
+            auto sendKey = [this, state](int keycode) {
+                d->remoteInterface->keyboard_key(keycode, state);
+            };
+            auto sendMod = [&]() {
+                switch (keycode->level) {
+                case 0: break;
+                case 1: sendKey(KEY_LEFTSHIFT); break;
+                case 2: sendKey(KEY_RIGHTALT); break;
+                default: qCWarning(KRDP) << "Unsupported key level" << keycode->level; break;
+                }
+            };
+            if (state) {
+                sendMod();
+                sendKey(keycode->code);
+            } else {
+                sendKey(keycode->code);
+                sendMod();
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void PlasmaScreencastV1Session::setClipboardData(std::unique_ptr<QMimeData> data)
+{
+    d->ignoreNextClipboardChange = true;
+    if (data) {
+        KSystemClipboard::instance()->setMimeData(data.release(), QClipboard::Clipboard);
+    } else {
+        KSystemClipboard::instance()->clear(QClipboard::Clipboard);
+    }
+}
+
+void PlasmaScreencastV1Session::onPacketReceived(const PipeWireEncodedStream::Packet &data)
+{
+    VideoFrame frameData;
+
+    frameData.size = size();
+    frameData.screens = d->screens;
+    frameData.data = data.data();
+    frameData.isKeyFrame = data.isKeyFrame();
+
+    Q_EMIT frameReceived(frameData);
+}
+
+}
+
+#include "PlasmaScreencastV1Session.moc"
