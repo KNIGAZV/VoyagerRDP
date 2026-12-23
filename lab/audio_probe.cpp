@@ -59,7 +59,8 @@ int main(int argc, char **argv)
             }
             static uint16_t ts = 0;
             ts = static_cast<uint16_t>(ts + 20);
-            if (audio->sendPcmFrames(pcm.data(), nframes, ts) && !*logged && audio->bytesSent() >= 16000) {
+            audio->enqueuePcmFrames(pcm.data(), nframes);
+            if (!*logged && audio->bytesSent() >= 16000) {
                 *logged = true;
                 qInfo("AUDIO_PROBE_OK rate=%u ch=%u bytes=%llu",
                       fmt.nSamplesPerSec,

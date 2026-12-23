@@ -732,6 +732,7 @@ void RdpConnection::run(std::stop_token stopToken)
                 d->audioStream->handleMessages();
             }
             if (d->audioStream->isActive()) {
+                d->audioStream->tick();
                 if (HANDLE ade = d->audioStream->dataEventHandle(); ade && ade != INVALID_HANDLE_VALUE && WaitForSingleObject(ade, 0) == (DWORD)WAIT_OBJECT_0) {
                     d->audioStream->flush();
                 }

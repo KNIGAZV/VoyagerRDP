@@ -59,6 +59,18 @@ public:
     void flush();
 
     /**
+     * Periodic housekeeping called from the session loop to finish guarding
+     * the initial WirePlumber default-sink switch race right after connect.
+     */
+    void tick();
+
+    /**
+     * Enqueue PCM frames into the ring buffer and signal dataEventHandle()
+     * (same path used by the PipeWire capture callback).
+     */
+    void enqueuePcmFrames(const void *data, size_t nframes);
+
+    /**
      * Send PCM frames directly (matching selectedFormat()). Intended for
      * internal flushing and synthetic loopback testing.
      */

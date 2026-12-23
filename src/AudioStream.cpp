@@ -276,7 +276,11 @@ public:
         };
         latencyMs = envIntClamped("KRDP_AUDIO_LATENCY_MS", 40, 10, 200);
         silenceTailMs = envIntClamped("KRDP_AUDIO_SILENCE_MS", 250, 50, 5000);
-        dataEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        dataEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        if (!dataEvent || dataEvent == INVALID_HANDLE_VALUE) {
+            qCWarning(KRDP) << "RDPSND failed to create manual-reset dataEvent";
+            dataEvent = nullptr;
+        }
     }
 
     ~Private()
@@ -474,6 +478,7 @@ public:
             PW_KEY_NODE_PAUSE_ON_IDLE, "false",
             PW_KEY_NODE_PASSIVE, "false",
             PW_KEY_OBJECT_LINGER, "false",
+            PW_KEY_PRIORITY_SESSION, "2000",
             PW_KEY_NODE_LATENCY, latencyProp.constData(),
             nullptr);
 
@@ -585,27 +590,82 @@ public:
     void stopPipeWireCapture() {}
 #endif
 
+    bool waitForSinkVisible(int timeoutMs) const
+    {
+        const int64_t deadline = nowMs() + timeoutMs;
+        while (nowMs() < deadline) {
+            const QString sinks = runProcessStdout(QStringLiteral("pactl"), {QStringLiteral("list"), QStringLiteral("short"), QStringLiteral("sinks")}, 800);
+            if (sinks.contains(sinkName)) {
+                return true;
+            }
+            usleep(50 * 1000);
+        }
+        return false;
+    }
+
+    void moveActiveStreamsToOurSink()
+    {
+        const auto inputs = listMovableSinkInputs(sinkName);
+        for (const auto &in : inputs) {
+            if (moveSinkInput(in.id, sinkName)) {
+                if (std::find(movedSinkInputIds.begin(), movedSinkInputIds.end(), in.id) == movedSinkInputIds.end()) {
+                    movedSinkInputIds.push_back(in.id);
+                }
+                qCInfo(KRDP) << "Moved audio stream sink-input" << in.id << "to" << sinkName;
+            }
+        }
+    }
+
     void redirectSystemAudio()
     {
         const QString prev = readDefaultAudioSinkName();
         if (!prev.isEmpty() && !prev.startsWith(QStringLiteral("krdp_audio_sink"))) {
             previousDefaultSink = prev;
         }
+        if (!waitForSinkVisible(800)) {
+            qCWarning(KRDP) << "PipeWire sink" << sinkName << "not yet visible in pactl; attempting redirect anyway";
+        }
         if (setDefaultAudioSinkName(sinkName)) {
             switchedDefaultSink = true;
-            qCInfo(KRDP) << "Audio redirected: default sink" << previousDefaultSink << "->" << sinkName;
+            const QString actual = readDefaultAudioSinkName();
+            if (actual == sinkName) {
+                qCInfo(KRDP) << "Audio redirected: default sink" << previousDefaultSink << "->" << sinkName;
+            } else {
+                qCWarning(KRDP) << "Audio redirect requested" << sinkName << "but WirePlumber currently reports" << actual << "(will retry)";
+            }
         } else {
             qCWarning(KRDP) << "Could not switch runtime default.audio.sink to" << sinkName;
         }
-
-        const auto inputs = listMovableSinkInputs(sinkName);
+        redirectGuardUntilMs = nowMs() + 5000;
+        nextRedirectCheckMs = nowMs() + 400;
         movedSinkInputIds.clear();
-        for (const auto &in : inputs) {
-            if (moveSinkInput(in.id, sinkName)) {
-                movedSinkInputIds.push_back(in.id);
-                qCDebug(KRDP) << "Moved sink-input" << in.id << "to" << sinkName;
+        moveActiveStreamsToOurSink();
+    }
+
+    void checkRedirectGuard()
+    {
+        if (!switchedDefaultSink || !active.load(std::memory_order_acquire) || closing.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (redirectGuardUntilMs == 0) {
+            return;
+        }
+        const int64_t now = nowMs();
+        if (now > redirectGuardUntilMs) {
+            redirectGuardUntilMs = 0;
+            return;
+        }
+        if (now < nextRedirectCheckMs) {
+            return;
+        }
+        nextRedirectCheckMs = now + 500;
+        const QString cur = readDefaultAudioSinkName();
+        if (!cur.isEmpty() && cur != sinkName) {
+            if (setDefaultAudioSinkName(sinkName)) {
+                qCInfo(KRDP) << "Audio redirect re-applied after WirePlumber race:" << cur << "->" << sinkName;
             }
         }
+        moveActiveStreamsToOurSink();
     }
 
     void restoreSystemAudio()
@@ -688,11 +748,15 @@ public:
         }
     }
 
-    bool popChunk(std::vector<uint8_t> &out)
+    bool popChunk(std::vector<uint8_t> &out, bool &moreReady)
     {
         std::lock_guard<std::mutex> lock(ringMutex);
         const size_t cap = ringBuffer.size();
         if (cap == 0 || ringUsed < chunkBytes) {
+            moreReady = false;
+            if (dataEvent && dataEvent != INVALID_HANDLE_VALUE) {
+                ResetEvent(dataEvent);
+            }
             return false;
         }
         out.resize(chunkBytes);
@@ -703,6 +767,10 @@ public:
         }
         ringRead = (ringRead + chunkBytes) % cap;
         ringUsed -= chunkBytes;
+        moreReady = (ringUsed >= chunkBytes);
+        if (!moreReady && dataEvent && dataEvent != INVALID_HANDLE_VALUE) {
+            ResetEvent(dataEvent);
+        }
         return true;
     }
 
@@ -761,6 +829,9 @@ public:
     QString sinkName;
     QString previousDefaultSink;
     bool switchedDefaultSink = false;
+    int64_t redirectGuardUntilMs = 0;
+    int64_t nextRedirectCheckMs = 0;
+    std::atomic<bool> loggedFirstSend{false};
     std::vector<QString> movedSinkInputIds;
 
 #ifdef HAVE_PIPEWIRE_AUDIO
@@ -884,12 +955,16 @@ bool AudioStream::handleMessages()
 void AudioStream::flush()
 {
     if (!d->active.load(std::memory_order_acquire) || !d->rdpsnd || d->closing.load(std::memory_order_acquire)) {
+        if (d->dataEvent && d->dataEvent != INVALID_HANDLE_VALUE) {
+            ResetEvent(d->dataEvent);
+        }
         return;
     }
 
     constexpr int maxChunksPerWake = 4;
     for (int i = 0; i < maxChunksPerWake; ++i) {
-        if (!d->popChunk(d->sendScratch)) {
+        bool moreReady = false;
+        if (!d->popChunk(d->sendScratch, moreReady)) {
             break;
         }
         const int64_t now = nowMs();
@@ -902,6 +977,20 @@ void AudioStream::flush()
             break;
         }
     }
+}
+
+void AudioStream::tick()
+{
+    d->checkRedirectGuard();
+}
+
+void AudioStream::enqueuePcmFrames(const void *data, size_t nframes)
+{
+    if (!data || nframes == 0 || !d->active.load(std::memory_order_acquire)) {
+        return;
+    }
+    const size_t align = d->srcFormat.nBlockAlign > 0 ? d->srcFormat.nBlockAlign : 4;
+    d->pushPcmBytes(static_cast<const uint8_t *>(data), nframes * align);
 }
 
 bool AudioStream::sendPcmFrames(const void *data, size_t nframes, uint16_t timestampMs)
@@ -918,7 +1007,11 @@ bool AudioStream::sendPcmFrames(const void *data, size_t nframes, uint16_t times
         }
         return false;
     }
-    d->bytesSent.fetch_add(nframes * d->srcFormat.nBlockAlign, std::memory_order_relaxed);
+    const uint64_t total = d->bytesSent.fetch_add(nframes * d->srcFormat.nBlockAlign, std::memory_order_relaxed) + nframes * d->srcFormat.nBlockAlign;
+    bool expectedLog = false;
+    if (d->loggedFirstSend.compare_exchange_strong(expectedLog, true)) {
+        qCInfo(KRDP) << "RDPSND first audio packet sent:" << total << "bytes" << d->srcFormat.nSamplesPerSec << "Hz" << d->srcFormat.nChannels << "ch";
+    }
     return true;
 }
 
