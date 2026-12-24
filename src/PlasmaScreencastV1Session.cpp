@@ -26,6 +26,7 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -396,6 +397,9 @@ public:
         if (!m_rescanTimer->isActive()) {
             m_rescanTimer->start();
         }
+        if (m_keyPollTimer && !m_keyPollTimer->isActive()) {
+            m_keyPollTimer->start();
+        }
         qCInfo(KRDP) << "LocalTakeoverMonitor registered session; active=" << m_sessions.size()
                      << "devices=" << m_devices.size() << "locked=" << m_screenLocked;
     }
@@ -412,6 +416,9 @@ public:
         if (m_sessions.empty()) {
             if (m_rescanTimer) {
                 m_rescanTimer->stop();
+            if (m_keyPollTimer) {
+                m_keyPollTimer->stop();
+            }
             }
             closeInputDevices();
         }
@@ -425,9 +432,6 @@ public:
         }
         m_lastRemoteKeyMs = QDateTime::currentMSecsSinceEpoch();
     }
-
-    void addRemoteUInput() { ++m_uinputSessions; }
-    void removeRemoteUInput() { m_uinputSessions = std::max(0, m_uinputSessions - 1); }
 
     // Activity ages are compared against fixed windows; a missing timestamp
     // maps to an age older than any window so the unlock heuristics behave
@@ -476,12 +480,8 @@ private Q_SLOTS:
         const qint64 physAnyAge = activityAgeMs(now, m_lastPhysicalInputMs);
         const qint64 remoteKeyAge = activityAgeMs(now, m_lastRemoteKeyMs);
 
-        const bool remoteKeyRecent = (remoteKeyAge <= kRemoteKeyGraceMs);
-        // When remote input flows through /dev/uinput, remappers like keyd
-        // echo remote keys via an allowed virtual keyboard device.
-        const bool localUnlock = (m_uinputSessions > 0)
-            ? (!remoteKeyRecent && (physKeyAge <= kLocalUnlockWindowMs || physAnyAge <= kLocalUnlockWindowMs))
-            : ((physKeyAge <= kLocalUnlockWindowMs) || (physAnyAge <= kLocalUnlockWindowMs && !remoteKeyRecent));
+        const bool localUnlock = (physKeyAge <= kLocalUnlockWindowMs)
+            || (physAnyAge <= kLocalUnlockWindowMs && remoteKeyAge > kRemoteKeyGraceMs);
         if (!localUnlock) {
             qCInfo(KRDP) << "LocalTakeoverMonitor: remote unlock detected (physKeyAgeMs=" << physKeyAge
                          << "physAnyAgeMs=" << physAnyAge << "remoteKeyAgeMs=" << remoteKeyAge << ") — keeping RDP session(s)";
@@ -514,10 +514,15 @@ private Q_SLOTS:
     }
 
 private:
+    static constexpr int kKeyStateBytes = (KEY_MAX / 8) + 1;
+    static constexpr int kKeyPollIntervalMs = 80;
+
     struct InputDev {
         dev_t rdev = 0;
         int fd = -1;
         QSocketNotifier *notifier = nullptr;
+        bool isPhysicalKeyboard = false;
+        std::array<unsigned char, kKeyStateBytes> prevKeys{};
     };
 
     LocalTakeoverMonitor() = default;
@@ -544,6 +549,13 @@ private:
         connect(m_rescanTimer, &QTimer::timeout, this, [this]() {
             if (!m_sessions.empty()) {
                 scanInputDevices();
+            }
+        });
+        m_keyPollTimer = new QTimer(this);
+        m_keyPollTimer->setInterval(kKeyPollIntervalMs);
+        connect(m_keyPollTimer, &QTimer::timeout, this, [this]() {
+            if (!m_sessions.empty()) {
+                pollPhysicalKeyboards();
             }
         });
     }
@@ -652,11 +664,25 @@ private:
                 close(fd);
                 continue;
             }
+            InputDev dev{};
+            dev.rdev = st.st_rdev;
+            dev.fd = fd;
+            std::error_code ec;
+            const auto sysPath = std::filesystem::path("/sys/class/input") / evName.toStdString() / "device";
+            const auto real = std::filesystem::canonical(sysPath, ec);
+            const bool isVirtual = ec || (real.string().find("/devices/virtual/") != std::string::npos);
+            unsigned long evBits = 0;
+            const bool hasEvKey = (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), &evBits) >= 0) && ((evBits & (1UL << EV_KEY)) != 0);
+            if (!isVirtual && hasEvKey) {
+                dev.isPhysicalKeyboard = true;
+                ioctl(fd, EVIOCGKEY(dev.prevKeys.size()), dev.prevKeys.data());
+            }
             auto *notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
             connect(notifier, &QSocketNotifier::activated, this, [this, fd]() {
                 onInputReadable(fd);
             });
-            m_devices.push_back(InputDev{st.st_rdev, fd, notifier});
+            dev.notifier = notifier;
+            m_devices.push_back(std::move(dev));
         }
     }
 
@@ -745,7 +771,59 @@ private:
             }
         }
 
-        if (!triggerWakeLock || m_sessions.empty()) {
+        if (triggerWakeLock) {
+            maybeTriggerWakeLock(now);
+        }
+    }
+
+    void pollPhysicalKeyboards()
+    {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        bool pressed = false;
+        for (size_t idx = 0; idx < m_devices.size();) {
+            auto &d = m_devices[idx];
+            if (!d.isPhysicalKeyboard || d.fd < 0) {
+                ++idx;
+                continue;
+            }
+            std::array<unsigned char, kKeyStateBytes> cur{};
+            if (ioctl(d.fd, EVIOCGKEY(cur.size()), cur.data()) < 0) {
+                if (errno == ENODEV) {
+                    removeDeviceByFd(d.fd);
+                    continue;
+                }
+                ++idx;
+                continue;
+            }
+            for (int b = 0; b < kKeyStateBytes; ++b) {
+                const unsigned char rising = static_cast<unsigned char>(cur[b] & ~d.prevKeys[b]);
+                if (!rising) {
+                    continue;
+                }
+                for (int bit = 0; bit < 8; ++bit) {
+                    if (!(rising & (1U << bit))) {
+                        continue;
+                    }
+                    const int code = b * 8 + bit;
+                    if (code >= BTN_MOUSE && code <= BTN_TASK) {
+                        continue;
+                    }
+                    m_lastPhysicalInputMs = now;
+                    m_lastPhysicalKeyMs = now;
+                    pressed = true;
+                }
+            }
+            d.prevKeys = cur;
+            ++idx;
+        }
+        if (pressed) {
+            maybeTriggerWakeLock(now);
+        }
+    }
+
+    void maybeTriggerWakeLock(qint64 now)
+    {
+        if (m_sessions.empty()) {
             return;
         }
         const qint64 minGap = m_screenLocked ? kWakeLockGapLockedMs : kWakeLockGapUnlockedMs;
@@ -776,10 +854,10 @@ private:
 
     bool m_initialized = false;
     bool m_screenLocked = false;
-    int m_uinputSessions = 0;
     bool m_warnedPerm = false;
     bool m_warnedMissingHelper = false;
     QTimer *m_rescanTimer = nullptr;
+    QTimer *m_keyPollTimer = nullptr;
     std::vector<InputDev> m_devices;
     std::vector<SessionEntry> m_sessions;
     qint64 m_lastWakeLockMs = 0;
@@ -984,9 +1062,7 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
         acquirePowerInhibit();
     }
     d->remoteInterface = new FakeInput();
-    if (d->uinput.initialize()) {
-        LocalTakeoverMonitor::instance().addRemoteUInput();
-    }
+    d->uinput.initialize();
     connect(KSystemClipboard::instance(), &KSystemClipboard::changed, this, [this](QClipboard::Mode mode) {
         if (mode != QClipboard::Clipboard) {
             return;
@@ -1016,7 +1092,6 @@ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
     }
     if (d->uinput.isActive()) {
         d->uinput.close();
-        LocalTakeoverMonitor::instance().removeRemoteUInput();
     }
     if (d->remoteInterface && d->remoteInterface->isActive()) {
         for (auto keycode : {KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA}) {
