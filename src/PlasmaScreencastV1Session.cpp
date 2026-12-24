@@ -131,6 +131,40 @@ static QImage wrapPipeWireFrameZeroCopy(const std::shared_ptr<PipeWireFrameData>
 // Shared capture path for every PipeWire frame callback: zero-copy wrap, owner
 // pinning, damage forwarding and capture timing. The returned frame keeps
 // rawOwner alive until it has been delivered (sendFrame() completes).
+static int screenRefreshRateHz(const QScreen *scr)
+{
+    if (!scr) {
+        return 60;
+    }
+    const double hz = scr->refreshRate();
+    if (hz < 30.0) {
+        return 60;
+    }
+    return std::clamp(int(std::lround(hz)), 30, 240);
+}
+
+static int maxRefreshRateForOutputs(const QRect &workspace, bool krdpOnly)
+{
+    int best = 0;
+    if (!qGuiApp) {
+        return 60;
+    }
+    for (const auto *scr : qGuiApp->screens()) {
+        if (!scr) {
+            continue;
+        }
+        if (krdpOnly) {
+            if (!scr->name().startsWith(QStringLiteral("Virtual-KRDP")) && !scr->name().contains(QStringLiteral("KRDP-"))) {
+                continue;
+            }
+        } else if (!workspace.isEmpty() && !workspace.intersects(scr->geometry())) {
+            continue;
+        }
+        best = std::max(best, screenRefreshRateHz(scr));
+    }
+    return best > 0 ? best : 60;
+}
+
 static std::optional<VideoFrame> buildVideoFrameFromPipeWire(const PipeWireFrame &frame)
 {
     if (!frame.dataFrame) {
@@ -1131,6 +1165,7 @@ void PlasmaScreencastV1Session::start()
                 }
                 out.size = out.raw.size();
                 out.screens = {QRect(0, 0, out.raw.width(), out.raw.height())};
+                out.refreshRate = screenRefreshRateHz(vscr);
                 setSize(out.raw.size());
                 Q_EMIT frameReceived(out);
             });
@@ -1282,6 +1317,7 @@ void PlasmaScreencastV1Session::start()
                                 }
                                 out.size = out.raw.size();
                                 out.screens = d->screens;
+                                out.refreshRate = maxRefreshRateForOutputs(d->workspace, true);
                                 setSize(logicalSize());
                                 Q_EMIT frameReceived(out);
                             });
@@ -1480,6 +1516,7 @@ void PlasmaScreencastV1Session::start()
                 }
                 out.size = out.raw.size();
                 out.screens = d->screens;
+                out.refreshRate = maxRefreshRateForOutputs(d->workspace, false);
                 setSize(logicalSize());
                 Q_EMIT frameReceived(out);
             });

@@ -43,6 +43,7 @@ struct VideoFrame {
     QRegion damage;
     bool hasDamage = false;
     double captureCopyMs = 0.0;
+    int refreshRate = 0;
     /**
      * Whether the packet contains all the information
      */

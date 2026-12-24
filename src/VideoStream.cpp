@@ -47,23 +47,26 @@ namespace KRdp
 
 namespace clk = std::chrono;
 
-static int detectTargetFrameRate()
+static bool hasTargetFrameRateEnv(int &envRate)
 {
     bool ok = false;
     const int envFps = qEnvironmentVariableIntValue("KRDP_TARGET_FPS", &ok);
     if (ok && envFps >= 15 && envFps <= 240) {
-        return envFps;
+        envRate = envFps;
+        return true;
     }
-    double maxHz = 60.0;
-    if (qGuiApp) {
-        for (const auto *scr : qGuiApp->screens()) {
-            const double hz = scr ? scr->refreshRate() : 0.0;
-            if (hz > maxHz) {
-                maxHz = hz;
-            }
-        }
+    return false;
+}
+
+static int detectTargetFrameRate()
+{
+    int envRate = 60;
+    if (hasTargetFrameRateEnv(envRate)) {
+        return envRate;
     }
-    return std::clamp(int(std::lround(maxHz)), 60, 240);
+    // Start conservatively at 60 Hz until captured frames report their real active refresh rate
+    // (avoids inheriting 240/300 Hz from a disabled physical monitor during virtual sessions).
+    return 60;
 }
 
 static int computeEncoderBitrate(const QSize &size, int fps)
@@ -1304,6 +1307,13 @@ void VideoStream::sendFrame(const VideoFrame &incoming)
     }
 
     VideoFrame frame = incoming;
+    int envRate = 0;
+    if (!hasTargetFrameRateEnv(envRate) && frame.refreshRate >= 30 && frame.refreshRate <= 240 && frame.refreshRate != d->maxFrameRate) {
+        qCInfo(KRDP) << "Adaptive target FPS updated from captured outputs:" << d->maxFrameRate << "->" << frame.refreshRate;
+        d->maxFrameRate = frame.refreshRate;
+        d->pacing.setMaxRate(d->maxFrameRate);
+        d->requestedFrameRate = d->maxFrameRate;
+    }
     bool reset = d->pendingReset.exchange(false);
     bool isProgressiveFrame = false;
 
