@@ -1,6 +1,6 @@
-# Enhanced KRdp Windows Client
+# VoyagerRDP Windows Client
 
-Lightweight single-file Windows GUI launcher (`EnhancedKRdp.exe`, no installer or runtime needed) for connecting to an Enhanced KRdp host over `MS-RDPEGFX` H.264/AVC420 with:
+Lightweight single-file Windows GUI launcher (`VoyagerRDP.exe`, no installer or runtime needed) for connecting to a VoyagerRDP host over `MS-RDPEGFX` H.264/AVC420 with:
 
 - **One-click 2-monitor / multi-monitor mode** (`use multimon:i:1`).
 - **Auto-tuned low-latency LAN `.rdp` profile** (H.264 video playback mode, font smoothing, desktop composition, dynamic resolution, clipboard).
@@ -11,5 +11,5 @@ Lightweight single-file Windows GUI launcher (`EnhancedKRdp.exe`, no installer o
 ## Build (from Linux or Windows)
 
 ```bash
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui -s -w" -o EnhancedKRdp.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-H=windowsgui -s -w" -o VoyagerRDP.exe .
 ```

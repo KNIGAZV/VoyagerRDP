@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
-# Enhanced KRdp — clean one-click uninstaller (EN/RU auto-detected by locale or --lang).
+# VoyagerRDP — clean one-click uninstaller (EN/RU auto-detected by locale or --lang).
 set -euo pipefail
 
 LANG_MODE=""
@@ -45,7 +45,7 @@ rm -f "$PREFIX_BIN/krdpserver-enhanced" "$PREFIX_BIN/krdpserver-enhanced.bin" \
       "$PREFIX_BIN/krdp-display-mode" "$PREFIX_BIN/krdp-setup-sam" "$PREFIX_BIN/krdp-uninstall"
 
 for df in "$DESKTOP_ENHANCED" "$DESKTOP_FALLBACK"; do
-  if [[ -f "$df" ]] && grep -q '^# Managed-By: Enhanced KRdp' "$df"; then
+  if [[ -f "$df" ]] && grep -q '^# Managed-By: VoyagerRDP' "$df"; then
     rm -f "$df"
     echo "[OK] $(t "Removed managed desktop entry" "Удалён управляемый ярлык"): $df"
   fi
@@ -83,4 +83,4 @@ note_backup "$HOME/.config/krdpserverrc.bak_*" \
   "Note: backup of ~/.config/krdpserverrc exists in ~/.config/." \
   "Примечание: резервная копия ~/.config/krdpserverrc оставлена в ~/.config/."
 
-echo "[OK] $(t "Enhanced KRdp removed." "Enhanced KRdp удалён.")"
+echo "[OK] $(t "VoyagerRDP removed." "VoyagerRDP удалён.")"

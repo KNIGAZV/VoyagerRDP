@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
-# Enhanced KRdp — one-click installer for KDE Plasma 6 Wayland (EN/RU).
+# VoyagerRDP — one-click installer for KDE Plasma 6 Wayland (EN/RU).
 # Automatically checks the system, installs packages, builds or copies the paired
 # krdpserver + libKRdp bundle, generates TLS cert & NLA SAM DB, and starts the service.
 set -euo pipefail
@@ -160,22 +160,22 @@ warn() { printf '%s[!] %s%s\n' "$C_WARN" "$*" "$C_RST"; }
 # gui_dialog MODE TEXT [TITLE] — single place for kdialog/zenity differences.
 # MODE: error | yesno | password | sorry | info. TITLE is used by zenity --password.
 gui_dialog() {
-  local mode="$1" text="$2" title="${3:-Enhanced KRdp}"
+  local mode="$1" text="$2" title="${3:-VoyagerRDP}"
   if [[ "$GUI_TOOL" == "kdialog" ]]; then
     case "$mode" in
-      error)    kdialog --title "Enhanced KRdp" --error "$text" ;;
-      yesno)    kdialog --title "Enhanced KRdp" --yesno "$text" ;;
-      password) kdialog --title "Enhanced KRdp" --password "$text" ;;
-      sorry)    kdialog --title "Enhanced KRdp" --sorry "$text" ;;
-      info)     kdialog --title "Enhanced KRdp" --msgbox "$text" ;;
+      error)    kdialog --title "VoyagerRDP" --error "$text" ;;
+      yesno)    kdialog --title "VoyagerRDP" --yesno "$text" ;;
+      password) kdialog --title "VoyagerRDP" --password "$text" ;;
+      sorry)    kdialog --title "VoyagerRDP" --sorry "$text" ;;
+      info)     kdialog --title "VoyagerRDP" --msgbox "$text" ;;
     esac
   else
     case "$mode" in
-      error)    zenity --error --title="Enhanced KRdp" --text="$text" ;;
-      yesno)    zenity --question --title="Enhanced KRdp" --text="$text" ;;
+      error)    zenity --error --title="VoyagerRDP" --text="$text" ;;
+      yesno)    zenity --question --title="VoyagerRDP" --text="$text" ;;
       password) zenity --password --title="$title" ;;
-      sorry)    zenity --warning --title="Enhanced KRdp" --text="$text" ;;
-      info)     zenity --info --title="Enhanced KRdp" --text="$text" ;;
+      sorry)    zenity --warning --title="VoyagerRDP" --text="$text" ;;
+      info)     zenity --info --title="VoyagerRDP" --text="$text" ;;
     esac
   fi
 }
@@ -223,8 +223,8 @@ ask_password() {
   fi
   if [[ $USE_GUI -eq 1 ]]; then
     while true; do
-      p1="$(gui_dialog password "$(t "Choose an RDP login password (user: $USER)" "Придумайте пароль для входа по удалёнке (пользователь: $USER)")" "Enhanced KRdp — $(t "RDP password for $USER" "пароль RDP для $USER")")" || fail "$(t "Installation cancelled." "Установка отменена.")"
-      p2="$(gui_dialog password "$(t "Confirm password" "Повторите пароль для проверки")" "Enhanced KRdp — $(t "confirm password" "повторите пароль")")" || fail "$(t "Installation cancelled." "Установка отменена.")"
+      p1="$(gui_dialog password "$(t "Choose an RDP login password (user: $USER)" "Придумайте пароль для входа по удалёнке (пользователь: $USER)")" "VoyagerRDP — $(t "RDP password for $USER" "пароль RDP для $USER")")" || fail "$(t "Installation cancelled." "Установка отменена.")"
+      p2="$(gui_dialog password "$(t "Confirm password" "Повторите пароль для проверки")" "VoyagerRDP — $(t "confirm password" "повторите пароль")")" || fail "$(t "Installation cancelled." "Установка отменена.")"
       if [[ -z "$p1" ]]; then
         warn "$(t "Password cannot be empty." "Пароль не может быть пустым.")"
         continue
@@ -346,7 +346,7 @@ sys.exit(0 if parse(sys.argv[1]) >= parse(sys.argv[2]) else 1)
 PY_VER
 }
 
-say "$(t "Enhanced KRdp — system check" "Enhanced KRdp — проверка системы")"
+say "$(t "VoyagerRDP — system check" "VoyagerRDP — проверка системы")"
 
 [[ "$(uname -s)" == "Linux" ]] || fail "$(t "Only Linux (KDE Plasma 6 Wayland) is supported." "Поддерживается только Linux (KDE Plasma 6 Wayland).")"
 
@@ -355,7 +355,7 @@ SESSION_TYPE="${XDG_SESSION_TYPE:-}"
 if [[ "${DE,,}" == *kde* ]]; then
   ok "$(t "Desktop environment" "Рабочий стол"): $DE"
 else
-  warn "$(t "Current desktop '$DE' does not look like KDE Plasma 6. Enhanced KRdp requires KDE Plasma 6 on Wayland." "Текущая среда '$DE' не похожа на KDE Plasma 6. Enhanced KRdp работает только в KDE Plasma 6 на Wayland.")"
+  warn "$(t "Current desktop '$DE' does not look like KDE Plasma 6. VoyagerRDP requires KDE Plasma 6 on Wayland." "Текущая среда '$DE' не похожа на KDE Plasma 6. VoyagerRDP работает только в KDE Plasma 6 на Wayland.")"
 fi
 if [[ "$SESSION_TYPE" == "wayland" ]]; then
   ok "$(t "Session: Wayland" "Сессия: Wayland")"
@@ -553,7 +553,7 @@ if [[ $MODE_CHECK -eq 1 ]]; then
   exit 0
 fi
 
-if ! ask_yes_no "$(t "Install Enhanced KRdp for '$USER' on ${OPT_ADDRESS}:${CHOSEN_PORT} (video: ${VIDEO_BACKEND})?" "Установить Enhanced KRdp для '$USER' на ${OPT_ADDRESS}:${CHOSEN_PORT} (видео: ${VIDEO_BACKEND})?")" "y"; then
+if ! ask_yes_no "$(t "Install VoyagerRDP for '$USER' on ${OPT_ADDRESS}:${CHOSEN_PORT} (video: ${VIDEO_BACKEND})?" "Установить VoyagerRDP для '$USER' на ${OPT_ADDRESS}:${CHOSEN_PORT} (видео: ${VIDEO_BACKEND})?")" "y"; then
   echo "$(t "Installation cancelled." "Установка отменена.")"
   exit 0
 fi
@@ -674,7 +674,7 @@ case "$DISTRO_FAMILY" in
 esac
 
 if [[ -z "$USE_PREBUILT" ]]; then
-  say "$(t "Building Enhanced KRdp (krdpserver + libKRdp) — this takes a couple of minutes..." "Собираю Enhanced KRdp (krdpserver + libKRdp) — это займёт пару минут...")"
+  say "$(t "Building VoyagerRDP (krdpserver + libKRdp) — this takes a couple of minutes..." "Собираю VoyagerRDP (krdpserver + libKRdp) — это займёт пару минут...")"
   cmake -S "$REPO_DIR" -B "$REPO_DIR/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF \
@@ -714,10 +714,10 @@ fi
 # when a distro /usr/share/applications/org.kde.krdpserver.desktop points to /usr/bin/krdpserver.
 mkdir -p "$HOME/.local/share/applications"
 cat > "$HOME/.local/share/applications/org.kde.krdpserver-enhanced.desktop" << KDESK_EOF
-# Managed-By: Enhanced KRdp
+# Managed-By: VoyagerRDP
 [Desktop Entry]
 Type=Application
-Name=Enhanced KRdp Server
+Name=VoyagerRDP Server
 Exec=${PREFIX_BIN}/krdpserver-enhanced.bin
 NoDisplay=true
 X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input
@@ -850,7 +850,7 @@ add_firewall_rules() {
   local tool="$1" port="$2"
   case "$tool" in
     ufw)
-      run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do ufw allow from "$net" to any port "$1" proto tcp comment "Enhanced KRdp LAN/VPN"; done' _ "$port" ;;
+      run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do ufw allow from "$net" to any port "$1" proto tcp comment "VoyagerRDP LAN/VPN"; done' _ "$port" ;;
     firewalld)
       run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$net\" port port=\"$1\" protocol=\"tcp\" accept"; done; firewall-cmd --reload' _ "$port" ;;
     *) return 1 ;;
@@ -878,7 +878,7 @@ fi
 {
   cat << UNIT_EOF
 [Unit]
-Description=Enhanced KRdp Server (KDE Plasma 6 Wayland)
+Description=VoyagerRDP Server (KDE Plasma 6 Wayland)
 After=plasma-workspace.target
 
 [Service]
@@ -940,7 +940,7 @@ else
 fi
 
 IP="$(get_primary_ip)"
-RDP_FILE="$DATA_DIR/Enhanced-KRdp.rdp"
+RDP_FILE="$DATA_DIR/VoyagerRDP.rdp"
 cat > "$RDP_FILE" << RDP_EOF
 full address:s:${IP}:${CHOSEN_PORT}
 username:s:${USER}
@@ -958,13 +958,13 @@ redirectclipboard:i:1
 RDP_EOF
 chmod 644 "$RDP_FILE"
 if [[ -d "$HOME/Desktop" ]]; then
-  cp -f "$RDP_FILE" "$HOME/Desktop/Enhanced-KRdp.rdp"
-  chmod 644 "$HOME/Desktop/Enhanced-KRdp.rdp"
+  cp -f "$RDP_FILE" "$HOME/Desktop/VoyagerRDP.rdp"
+  chmod 644 "$HOME/Desktop/VoyagerRDP.rdp"
 fi
 ok "$(t "Ready-to-use Windows client shortcut saved" "Готовый ярлык для Windows сохранён"): $RDP_FILE"
 if [[ "$LANG_MODE" == "ru" ]]; then
   SUMMARY="$(cat << SUM_RU
-Enhanced KRdp установлен и готов к работе!
+VoyagerRDP установлен и готов к работе!
 
 Как подключиться:
   Адрес:  ${IP}:${CHOSEN_PORT}
@@ -972,7 +972,7 @@ Enhanced KRdp установлен и готов к работе!
   Пароль: тот, что вы только что задали
 
 Советы:
-  - На Windows: просто скопируйте и запустите готовый файл Enhanced-KRdp.rdp (все мониторы уже включены) — либо введите ${IP}:${CHOSEN_PORT} в mstsc.
+  - На Windows: просто скопируйте и запустите готовый файл VoyagerRDP.rdp (все мониторы уже включены) — либо введите ${IP}:${CHOSEN_PORT} в mstsc.
   - На Android (Microsoft Windows App): после входа нажмите меню сверху и переключитесь с мыши на палец (Touch).
   - При первом подключении подтвердите самоподписанный сертификат.
   - Безопасность: не пробрасывайте порт RDP напрямую в интернет — используйте WireGuard / Tailscale / VPN.
@@ -984,7 +984,7 @@ SUM_RU
   fi
 else
   SUMMARY="$(cat << SUM_EN
-Enhanced KRdp is installed and ready!
+VoyagerRDP is installed and ready!
 
 How to connect:
   Address:  ${IP}:${CHOSEN_PORT}
@@ -992,7 +992,7 @@ How to connect:
   Password: the password you just configured
 
 Tips:
-  - On Windows: copy and double-click the generated Enhanced-KRdp.rdp file (multi-monitor is pre-enabled) — or enter ${IP}:${CHOSEN_PORT} in mstsc.
+  - On Windows: copy and double-click the generated VoyagerRDP.rdp file (multi-monitor is pre-enabled) — or enter ${IP}:${CHOSEN_PORT} in mstsc.
   - On Android (Microsoft Windows App): open the top floating menu and switch from Mouse pointer to Touch (finger).
   - Accept the self-signed TLS certificate on first connect.
   - Security: never expose the raw RDP port directly to the public internet — use WireGuard / Tailscale / VPN.

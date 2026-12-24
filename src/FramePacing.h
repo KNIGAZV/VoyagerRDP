@@ -29,14 +29,20 @@ public:
         initialized = true;
         last = now;
 
-        // Number of frames that can be in flight at the current RTT and rate.
-        const int64_t rttMs = std::clamp<int64_t>(rtt.count(), 1, 2000);
-        const int inFlight = int((rttMs * rate + 999) / 1000);
+        // Number of frames that can be in flight at the target rate and RTT.
+        // Using maxRate avoids a feedback spiral where throttling shrinks the
+        // window and traps req_fps at a low rate; the floor of 4/3 matches
+        // VideoStream::maxPendingFrames() so normal ACK batching on low-RTT
+        // links does not trigger false backoff.
+        const int64_t rttMs = std::clamp<int64_t>(rtt.count(), 1, 250);
+        const int inFlight = int((rttMs * maxRate + 999) / 1000);
+        const int backoffThreshold = std::max(4, inFlight + 2);
+        const int recoverThreshold = std::max(3, inFlight + 1);
         const int stepUp = std::max(5, maxRate / 12);
 
-        if (queued >= 3 || outstanding > inFlight + 2) {
+        if (queued >= 3 || outstanding > backoffThreshold) {
             rate = std::max(minRate, rate * 3 / 4);
-        } else if (queued <= 1 && outstanding <= inFlight + 1) {
+        } else if (queued <= 1 && outstanding <= recoverThreshold) {
             rate = std::min(maxRate, rate + stepUp);
         }
         return rate;

@@ -940,7 +940,7 @@ static void acquirePowerInhibit()
         return;
     }
     QDBusReply<uint32_t> reply = iface.call(QStringLiteral("Inhibit"),
-                                            QStringLiteral("Enhanced KRdp"),
+                                            QStringLiteral("VoyagerRDP"),
                                             QStringLiteral("Active remote desktop session"));
     if (reply.isValid() && reply.value() != 0) {
         s_inhibitCookie = reply.value();

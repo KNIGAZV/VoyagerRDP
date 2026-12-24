@@ -80,7 +80,7 @@ const (
 	idStatusLabel = 301
 )
 
-const appClassName = "EnhancedKRdpWindow"
+const appClassName = "VoyagerRDPWindow"
 
 // winClassName is kept for the whole process lifetime: the registered window
 // class must stay valid while the window exists.
@@ -156,7 +156,7 @@ func detectStrings() uiStrings {
 	isRu := (lang & 0x3FF) == 0x19 // LANG_RUSSIAN
 	if isRu {
 		return uiStrings{
-			title:      "Enhanced KRdp",
+			title:      "VoyagerRDP",
 			subtitle:   "Подключение к Linux (KDE Wayland) · H.264 / 2 монитора",
 			addr:       "Адрес сервера (IP:порт):",
 			user:       "Логин:",
@@ -178,7 +178,7 @@ func detectStrings() uiStrings {
 		}
 	}
 	return uiStrings{
-		title:      "Enhanced KRdp",
+		title:      "VoyagerRDP",
 		subtitle:   "Connect to Linux (KDE Wayland) · H.264 / Dual Monitor",
 		addr:       "Server address (IP:port):",
 		user:       "Username:",
@@ -347,7 +347,7 @@ func doConnect() {
 		_ = credSave(host, c.Username, pass)
 	}
 
-	rdpFile := filepath.Join(os.TempDir(), "enhanced-krdp-session.rdp")
+	rdpFile := filepath.Join(os.TempDir(), "voyagerrdp-session.rdp")
 	if err := os.WriteFile(rdpFile, []byte(buildRDP(c, cleanAddr)), 0o600); err != nil {
 		msgBox(err.Error(), mbOK|mbIconErr)
 		return
@@ -474,7 +474,7 @@ func enableDPIAwareness() {
 	}
 }
 
-// applyCLIOverrides allows pre-fill via CLI: EnhancedKRdp.exe --host 192.168.1.20:3395 --user tester
+// applyCLIOverrides allows pre-fill via CLI: VoyagerRDP.exe --host 192.168.1.20:3395 --user tester
 func applyCLIOverrides(args []string) {
 	for i := 0; i < len(args); i++ {
 		switch {

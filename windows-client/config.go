@@ -41,7 +41,7 @@ func configPath() string {
 	if base == "" {
 		base, _ = os.UserConfigDir()
 	}
-	return filepath.Join(base, "EnhancedKRdp", "config.json")
+	return filepath.Join(base, "VoyagerRDP", "config.json")
 }
 
 func loadConfig() Config {

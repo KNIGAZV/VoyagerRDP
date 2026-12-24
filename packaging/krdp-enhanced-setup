@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
-# Per-user setup wizard for packaged Enhanced KRdp (DEB / RPM / Arch).
+# Per-user setup wizard for packaged VoyagerRDP (DEB / RPM / Arch).
 # Works both in a terminal and via KDE/GTK dialogs (kdialog / zenity).
 set -euo pipefail
 
@@ -143,22 +143,22 @@ warn() { printf '[!] %s\n' "$*"; }
 # gui_dialog MODE TEXT [TITLE] — single place for kdialog/zenity differences.
 # MODE: error | yesno | password | sorry | info. TITLE is used by zenity --password.
 gui_dialog() {
-  local mode="$1" text="$2" title="${3:-Enhanced KRdp}"
+  local mode="$1" text="$2" title="${3:-VoyagerRDP}"
   if [[ "$GUI_TOOL" == "kdialog" ]]; then
     case "$mode" in
-      error)    kdialog --title "Enhanced KRdp" --error "$text" ;;
-      yesno)    kdialog --title "Enhanced KRdp" --yesno "$text" ;;
-      password) kdialog --title "Enhanced KRdp" --password "$text" ;;
-      sorry)    kdialog --title "Enhanced KRdp" --sorry "$text" ;;
-      info)     kdialog --title "Enhanced KRdp" --msgbox "$text" ;;
+      error)    kdialog --title "VoyagerRDP" --error "$text" ;;
+      yesno)    kdialog --title "VoyagerRDP" --yesno "$text" ;;
+      password) kdialog --title "VoyagerRDP" --password "$text" ;;
+      sorry)    kdialog --title "VoyagerRDP" --sorry "$text" ;;
+      info)     kdialog --title "VoyagerRDP" --msgbox "$text" ;;
     esac
   else
     case "$mode" in
-      error)    zenity --error --title="Enhanced KRdp" --text="$text" ;;
-      yesno)    zenity --question --title="Enhanced KRdp" --text="$text" ;;
+      error)    zenity --error --title="VoyagerRDP" --text="$text" ;;
+      yesno)    zenity --question --title="VoyagerRDP" --text="$text" ;;
       password) zenity --password --title="$title" ;;
-      sorry)    zenity --warning --title="Enhanced KRdp" --text="$text" ;;
-      info)     zenity --info --title="Enhanced KRdp" --text="$text" ;;
+      sorry)    zenity --warning --title="VoyagerRDP" --text="$text" ;;
+      info)     zenity --info --title="VoyagerRDP" --text="$text" ;;
     esac
   fi
 }
@@ -193,8 +193,8 @@ ask_password() {
   fi
   if [[ $USE_GUI -eq 1 ]]; then
     while true; do
-      p1="$(gui_dialog password "$(t "Choose an RDP password (user: $USER)" "Придумайте пароль RDP (пользователь: $USER)")" "Enhanced KRdp — $USER")" || fail "$(t "Cancelled." "Отменено.")"
-      p2="$(gui_dialog password "$(t "Confirm password" "Повторите пароль")" "Enhanced KRdp — $(t "confirm" "повторите")")" || fail "$(t "Cancelled." "Отменено.")"
+      p1="$(gui_dialog password "$(t "Choose an RDP password (user: $USER)" "Придумайте пароль RDP (пользователь: $USER)")" "VoyagerRDP — $USER")" || fail "$(t "Cancelled." "Отменено.")"
+      p2="$(gui_dialog password "$(t "Confirm password" "Повторите пароль")" "VoyagerRDP — $(t "confirm" "повторите")")" || fail "$(t "Cancelled." "Отменено.")"
       [[ -n "$p1" ]] || continue
       [[ "$p1" == "$p2" ]] && { printf '%s' "$p1"; return; }
       gui_dialog sorry "$(t "Passwords do not match." "Пароли не совпали.")" >/dev/null 2>&1 || true
@@ -342,7 +342,7 @@ add_firewall_rules() {
   local tool="$1" port="$2"
   case "$tool" in
     ufw)
-      run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do ufw allow from "$net" to any port "$1" proto tcp comment "Enhanced KRdp LAN/VPN"; done' _ "$port" ;;
+      run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do ufw allow from "$net" to any port "$1" proto tcp comment "VoyagerRDP LAN/VPN"; done' _ "$port" ;;
     firewalld)
       run_root bash -c 'set -e; for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do firewall-cmd --permanent --add-rich-rule="rule family=\"ipv4\" source address=\"$net\" port port=\"$1\" protocol=\"tcp\" accept"; done; firewall-cmd --reload' _ "$port" ;;
     *) return 1 ;;
@@ -373,7 +373,7 @@ fi
 {
   cat << UNIT_EOF
 [Unit]
-Description=Enhanced KRdp Server (KDE Plasma 6 Wayland)
+Description=VoyagerRDP Server (KDE Plasma 6 Wayland)
 After=plasma-workspace.target
 
 [Service]
@@ -425,7 +425,7 @@ else
 fi
 
 IP="$(get_primary_ip)"
-RDP_FILE="$DATA_DIR/Enhanced-KRdp.rdp"
+RDP_FILE="$DATA_DIR/VoyagerRDP.rdp"
 cat > "$RDP_FILE" << RDP_EOF
 full address:s:${IP}:${CHOSEN_PORT}
 username:s:${USER}
@@ -440,11 +440,11 @@ desktopheight:i:1080
 RDP_EOF
 chmod 644 "$RDP_FILE"
 if [[ -d "$HOME/Desktop" ]]; then
-  cp -f "$RDP_FILE" "$HOME/Desktop/Enhanced-KRdp.rdp"
-  chmod 644 "$HOME/Desktop/Enhanced-KRdp.rdp"
+  cp -f "$RDP_FILE" "$HOME/Desktop/VoyagerRDP.rdp"
+  chmod 644 "$HOME/Desktop/VoyagerRDP.rdp"
 fi
 
-MSG="$(t "Enhanced KRdp is ready!\nAddress: ${IP}:${CHOSEN_PORT}\nUsername: ${USER}\nWindows shortcut: ${RDP_FILE} (multi-monitor enabled)." "Enhanced KRdp готов!\nАдрес: ${IP}:${CHOSEN_PORT}\nЛогин: ${USER}\nЯрлык для Windows: ${RDP_FILE} (все мониторы уже включены).")"
+MSG="$(t "VoyagerRDP is ready!\nAddress: ${IP}:${CHOSEN_PORT}\nUsername: ${USER}\nWindows shortcut: ${RDP_FILE} (multi-monitor enabled)." "VoyagerRDP готов!\nАдрес: ${IP}:${CHOSEN_PORT}\nЛогин: ${USER}\nЯрлык для Windows: ${RDP_FILE} (все мониторы уже включены).")"
 if [[ $NEED_RELOGIN -eq 1 ]]; then
   MSG+=$'\n'"$(t "Log out and back in once for local keyboard takeover." "Один раз выйдите и войдите обратно для перехвата с клавиатуры.")"
 fi

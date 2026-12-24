@@ -1,15 +1,15 @@
-# Enhanced KRdp (KDE Plasma 6 Wayland)
+# VoyagerRDP (KDE Plasma 6 Wayland)
 
 [English](README.md) | [Русский](README.ru.md)
 
 An enhanced fork of KDE [`krdp`](https://invent.kde.org/plasma/krdp) (based on `6.6.4`) designed for daily remote desktop use on **KDE Plasma 6 Wayland** from **Windows (`mstsc /multimon`)** and **Android (Microsoft Windows App)**.
 
-> **Quick start (one click):** download a Release archive (with prebuilt `dist/` when available) or clone this repository, open the folder, and double-click **`Install Enhanced KRdp.desktop`** — or run `./install.sh`.
+> **Quick start (one click):** download a Release archive (with prebuilt `dist/` when available) or clone this repository, open the folder, and double-click **`Install VoyagerRDP.desktop`** — or run `./install.sh`.
 
 ## Quick install
 
 1. Download/unpack a release archive or clone this repository.
-2. Double-click **`Install Enhanced KRdp.desktop`** — or run `./install.sh`.
+2. Double-click **`Install VoyagerRDP.desktop`** — or run `./install.sh`.
 3. Follow the prompts (confirm system password if packages need installing, and choose your RDP password).
 
 `install.sh` automatically selects **English or Russian** based on your system locale (override with `--lang en` or `--lang ru`) and handles:
@@ -18,7 +18,7 @@ An enhanced fork of KDE [`krdp`](https://invent.kde.org/plasma/krdp) (based on `
 - Using a prebuilt `dist/` bundle when present (zero compilation), otherwise building the **paired** `krdpserver` + `libKRdp.so*` targets so the ABI always matches.
 - Installing a managed fallback `org.kde.krdpserver.desktop` if the distro `krdp` package is not installed, so KWin Wayland grants screencast/`FakeInput` access.
 - Generating a self-signed TLS certificate, creating the NLA SAM database (`--stdin`, mode `600`, no password in argv), enabling `SystemUserEnabled=true` in `~/.config/krdpserverrc` (with backup), optionally adding your user to the `input` group for local takeover, and starting `krdp-enhanced.service`.
-- Verifying bundle ABI (`dist/BUNDLE_INFO.txt`), installing missing runtime libraries (`freerdp3`, `kpipewire`, `qt6keychain`, `kf6*`, `ffmpeg`), checking `ldd` for zero missing `.so` files, optionally opening the port for **private LAN/VPN subnets only** (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`), and generating a ready-to-use **`Enhanced-KRdp.rdp`** file (multi-monitor + audio + NLA pre-enabled).
+- Verifying bundle ABI (`dist/BUNDLE_INFO.txt`), installing missing runtime libraries (`freerdp3`, `kpipewire`, `qt6keychain`, `kf6*`, `ffmpeg`), checking `ldd` for zero missing `.so` files, optionally opening the port for **private LAN/VPN subnets only** (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`), and generating a ready-to-use **`VoyagerRDP.rdp`** file (multi-monitor + audio + NLA pre-enabled).
 
 Useful flags:
 - `./install.sh --check` — read-only environment check.
@@ -26,7 +26,7 @@ Useful flags:
 - `./install.sh --bundle ./dist` — install from a prebuilt `krdpserver` + `libKRdp.so*` directory.
 - `./install.sh --address 10.x.x.x --port 3391` — bind to a specific VPN/LAN address and port.
 - `./install.sh --no-firewall` — do not modify `ufw` / `firewalld` rules.
-- `./uninstall.sh` (or `~/.local/bin/krdp-uninstall`) — cleanly stop and remove Enhanced KRdp.
+- `./uninstall.sh` (or `~/.local/bin/krdp-uninstall`) — cleanly stop and remove VoyagerRDP.
 
 > **Security note:** never expose the raw RDP port directly to the public internet. Use WireGuard, Tailscale, or another VPN (see [SECURITY.md](SECURITY.md)).
 
@@ -85,9 +85,9 @@ Useful flags:
 
 ## Packages & release bundles
 
-- **Kubuntu / Ubuntu 26.04 (`.deb`, recommended):** install `enhanced-krdp_6.6.4-1_amd64.deb` via `sudo apt install ./enhanced-krdp_6.6.4-1_amd64.deb` (or double-click), then run **Setup Enhanced KRdp** from the app menu (or `krdp-enhanced-setup`). Build your own with `./packaging/make-deb.sh ./build/bin`.
+- **Kubuntu / Ubuntu 26.04 (`.deb`, recommended):** install `voyagerrdp_6.6.4-1_amd64.deb` via `sudo apt install ./voyagerrdp_6.6.4-1_amd64.deb` (or double-click), then run **Setup VoyagerRDP** from the app menu (or `krdp-enhanced-setup`). Build your own with `./packaging/make-deb.sh ./build/bin`.
 - **Arch Linux:** `makepkg -si` inside `packaging/arch/` (verified container build on `archlinux:latest`, Qt 6.12 / KF 6.33 / `libavcodec 63`).
-- **Fedora:** RPM spec at `packaging/fedora/enhanced-krdp.spec` (verified `rpmbuild -bb` on `fedora:43`, Qt 6.10.3 / KF 6.30 / `libavcodec 61`).
+- **Fedora:** RPM spec at `packaging/fedora/voyagerrdp.spec` (verified `rpmbuild -bb` on `fedora:43`, Qt 6.10.3 / KF 6.30 / `libavcodec 61`).
 - **Portable `.tar.gz` bundle:** build `KRdp` and `krdpserver`, then run:
 
 ```bash

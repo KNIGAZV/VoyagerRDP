@@ -14,5 +14,11 @@ int main() {
     assert(p.sample(t+=500ms,30ms,10,0)==10);
     for(int i=0;i<10;i++) p.sample(t+=500ms,30ms,1,0);
     assert(p.sample(t,30ms,1,0)==60);
-    std::cout<<"PASS pacing: normal, backlog, cooldown, floor, recovery\n";
+    // Low-RTT ACK batching (pending=3 at 12 ms) must stay at 60 and recover cleanly.
+    assert(p.sample(t+=500ms,12ms,3,0)==60);
+    assert(p.sample(t+=500ms,12ms,4,0)==60);
+    assert(p.sample(t+=500ms,12ms,5,0)==45);
+    for(int i=0;i<6;i++) p.sample(t+=500ms,12ms,3,0);
+    assert(p.sample(t,12ms,3,0)==60);
+    std::cout<<"PASS pacing: normal, backlog, cooldown, floor, recovery, low-rtt\n";
 }

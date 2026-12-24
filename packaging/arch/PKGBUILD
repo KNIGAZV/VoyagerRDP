@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
-# Maintainer: Enhanced KRdp <noreply@users.noreply.github.com>
-pkgname=enhanced-krdp
+# Maintainer: VoyagerRDP <noreply@users.noreply.github.com>
+pkgname=voyagerrdp
 pkgver=6.6.4
 pkgrel=1
-pkgdesc="Enhanced KRdp remote desktop server for KDE Plasma 6 Wayland"
+pkgdesc="VoyagerRDP remote desktop server for KDE Plasma 6 Wayland"
 arch=('x86_64')
 url="https://invent.kde.org/plasma/krdp"
 license=('LGPL-2.1-only' 'LGPL-3.0-only')
@@ -27,15 +27,15 @@ build() {
 
 package() {
   local srcdir_root="${startdir}/../.."
-  install -Dm755 "$srcdir/build/bin/krdpserver" "$pkgdir/usr/lib/enhanced-krdp/krdpserver"
-  cp -a "$srcdir/build/bin"/libKRdp.so* "$pkgdir/usr/lib/enhanced-krdp/"
+  install -Dm755 "$srcdir/build/bin/krdpserver" "$pkgdir/usr/lib/voyagerrdp/krdpserver"
+  cp -a "$srcdir/build/bin"/libKRdp.so* "$pkgdir/usr/lib/voyagerrdp/"
 
   install -dm755 "$pkgdir/usr/bin"
   cat > "$pkgdir/usr/bin/krdpserver-enhanced" << 'WRAP_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-export LD_LIBRARY_PATH="/usr/lib/enhanced-krdp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec /usr/lib/enhanced-krdp/krdpserver "$@"
+export LD_LIBRARY_PATH="/usr/lib/voyagerrdp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec /usr/lib/voyagerrdp/krdpserver "$@"
 WRAP_EOF
   chmod 755 "$pkgdir/usr/bin/krdpserver-enhanced"
 
@@ -47,19 +47,19 @@ WRAP_EOF
   cat > "$pkgdir/usr/share/applications/org.kde.krdpserver-enhanced.desktop" << 'KWIN_DSK'
 [Desktop Entry]
 Type=Application
-Name=Enhanced KRdp Server
-Exec=/usr/lib/enhanced-krdp/krdpserver
+Name=VoyagerRDP Server
+Exec=/usr/lib/voyagerrdp/krdpserver
 NoDisplay=true
 X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input
 KWIN_DSK
 
-  cat > "$pkgdir/usr/share/applications/enhanced-krdp-setup.desktop" << 'SETUP_DSK'
+  cat > "$pkgdir/usr/share/applications/voyagerrdp-setup.desktop" << 'SETUP_DSK'
 [Desktop Entry]
 Type=Application
-Name=Setup Enhanced KRdp
-Name[ru]=Настроить Enhanced KRdp
-Comment=Configure Enhanced KRdp remote desktop for your KDE Wayland session
-Comment[ru]=Настройка удалённого рабочего стола Enhanced KRdp для вашей сессии KDE Wayland
+Name=Setup VoyagerRDP
+Name[ru]=Настроить VoyagerRDP
+Comment=Configure VoyagerRDP remote desktop for your KDE Wayland session
+Comment[ru]=Настройка удалённого рабочего стола VoyagerRDP для вашей сессии KDE Wayland
 Exec=/usr/bin/krdp-enhanced-setup
 Icon=preferences-desktop-remote-desktop
 Terminal=false

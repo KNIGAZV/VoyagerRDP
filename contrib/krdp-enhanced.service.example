@@ -1,5 +1,5 @@
 [Unit]
-Description=Enhanced KRdp Server (KDE Plasma 6 Wayland)
+Description=VoyagerRDP Server (KDE Plasma 6 Wayland)
 After=plasma-workspace.target
 
 [Service]

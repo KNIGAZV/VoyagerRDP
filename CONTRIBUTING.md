@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for helping improve Enhanced KRdp!
+Thank you for helping improve VoyagerRDP!
 
 ## Key invariants
 
@@ -24,7 +24,7 @@ Before opening a pull request, run:
 ```bash
 bash -n install.sh uninstall.sh packaging/*.sh lab/*.sh
 python3 -m py_compile contrib/krdp-setup-sam contrib/krdp-display-mode
-desktop-file-validate "Install Enhanced KRdp.desktop"
+desktop-file-validate "Install VoyagerRDP.desktop"
 ```
 
 For protocol/wire-level tests in an isolated container namespace, see [`lab/README.md`](lab/README.md).

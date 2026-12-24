@@ -1,9 +1,9 @@
 # Changelog
 
-## 0.1.0 (Enhanced KRdp, based on KDE `krdp` 6.6.4)
+## 0.1.0 (VoyagerRDP, based on KDE `krdp` 6.6.4)
 
 ### Added
-- **Audio redirection (`src/AudioStream.h`, `src/AudioStream.cpp`, `src/RdpConnection.cpp`):** implemented server-side `RDPSND` (static `rdpsnd` + `AUDIO_PLAYBACK_DVC` fallback) backed by a temporary virtual PipeWire `Audio/Sink` (`libpipewire-0.3`). Negotiates 16-bit PCM (`48/44.1/22.05 kHz`), skips idle silence to save WAN bandwidth, moves active non-filter streams away from local speakers, switches only runtime `default.audio.sink`, and cleanly restores speakers on disconnect/crash. Enabled `audiomode:i:0` by default in `windows-client/config.go` and `install.sh`-generated `Enhanced-KRdp.rdp`. Added `lab/audio_probe.cpp` and `lab/audio_loopback.sh` (verified both static `rdpsnd` and DVC modes).
+- **Audio redirection (`src/AudioStream.h`, `src/AudioStream.cpp`, `src/RdpConnection.cpp`):** implemented server-side `RDPSND` (static `rdpsnd` + `AUDIO_PLAYBACK_DVC` fallback) backed by a temporary virtual PipeWire `Audio/Sink` (`libpipewire-0.3`). Negotiates 16-bit PCM (`48/44.1/22.05 kHz`), skips idle silence to save WAN bandwidth, moves active non-filter streams away from local speakers, switches only runtime `default.audio.sink`, and cleanly restores speakers on disconnect/crash. Enabled `audiomode:i:0` by default in `windows-client/config.go` and `install.sh`-generated `VoyagerRDP.rdp`. Added `lab/audio_probe.cpp` and `lab/audio_loopback.sh` (verified both static `rdpsnd` and DVC modes).
 - **Auto refresh-rate FPS & high-FPS pacing (`src/FramePacing.h`, `src/AbstractSession.cpp`, `src/VideoStream.cpp`):** remove hardcoded `60 FPS` cap; auto-detect max monitor refresh rate from `qGuiApp->screens()` (override with `KRDP_TARGET_FPS`, `15-240`), propagate to PipeWire `setMaxFramerate`, scale `gopSize = fps * 2` and `maxPending` (`4-12`), and remove artificial pacing sleeps when ACKs are active.
 - **Dual-surface parallel H.264 NVENC (`src/VideoStream.cpp`, `src/DesktopEncoder.h`):** bypass NVIDIA `h264_nvenc`'s hard `4096 px` max width limit on wide dual-monitor setups (`4480x1440`, `5056x1440`, etc.) by creating two `MS-RDPEGFX` surfaces (`CreateSurface` + `MapSurfaceToOutput`) and encoding both monitors in parallel via zero-copy ROI slices on two independent `h264_nvenc` contexts (no CPU fallback).
 - **NVENC low-latency tuning (`src/DesktopEncoder.h`):** disable `spatial-aq`/`temporal-aq`, reuse `AVFrame`, and scale `maxrate` dynamically by pixel area and FPS (`KRDP_NVENC_MAXRATE_MBPS`).
@@ -15,23 +15,24 @@
 - Client-driven multi-monitor virtual outputs (`KRDP_MULTI_VIRTUAL=1`) for 2-monitor clients connecting to 1-monitor hosts.
 - Windows-like exclusive virtual mode (`KRDP_VIRTUAL_EXCLUSIVE=1`) via `contrib/krdp-display-mode` with `maximizeMode`/panel save, restore, and crash recovery.
 - Optional local console takeover (`KRDP_LOCAL_TAKEOVER=1`) with evdev device filtering (`KRDP_INPUT_ALLOW_VIRTUAL`, `KRDP_INPUT_IGNORE_DEVICES`) and lock-on-disconnect (`KRDP_LOCK_ON_DISCONNECT=1`).
-- One-click bilingual (EN/RU) installer (`install.sh`, `Install Enhanced KRdp.desktop`), clean uninstaller (`uninstall.sh`), release bundler (`packaging/make-bundle.sh`), and `lab/` isolated loopback test suite.
+- One-click bilingual (EN/RU) installer (`install.sh`, `Install VoyagerRDP.desktop`), clean uninstaller (`uninstall.sh`), release bundler (`packaging/make-bundle.sh`), and `lab/` isolated loopback test suite.
 
 ### Fixed
+- **Low-RTT frame pacing & pending-frame accounting (`src/FramePacing.h`, `src/VideoStream.cpp`):** compute the in-flight window from `maxRate` (RTT clamped `1-250 ms`) with a floor matching `VideoStream::maxPendingFrames()` (`backoff >= 4`, `recover >= 3`) so normal ACK batching (`pending=3` at `12 ms` RTT) does not throttle `req_fps` down to `11-30 FPS`; update `frameDelay` when `dropQueuedFrame()` removes a failed frame.
 - `FakeInput::authenticate()` on async activation, `RDPEI` multitouch handling, mouse button release, and Android system cursor (`SYSPTR_DEFAULT`).
 - Bidirectional clipboard empty-payload unsigned underflow guard (`dataLen < 4`).
 - External TCP socket leak (`ESTAB`/`CLOSE-WAIT`) in `RdpConnection` via explicit `shutdown()` and `close()`.
-- XDG validation errors in `Install Enhanced KRdp.desktop` and terminal closing before users can read connection details.
+- XDG validation errors in `Install VoyagerRDP.desktop` and terminal closing before users can read connection details.
 - Atomic `0600` creation for `sam.db.tmp` in `contrib/krdp-setup-sam`.
 - Fixed critical KWin Wayland permission denial / `SIGSEGV` when installing alongside stock `krdp`: `install.sh` now installs a dedicated `org.kde.krdpserver-enhanced.desktop` matching the real `krdpserver-enhanced.bin` path.
 - Added `d->isActive()` null-proxy guards to `Screencasting::createRegionStream()` and `createVirtualMonitorStream()` (`src/screencasting.cpp`).
 - Fixed `set -o pipefail` + `grep -q` false negatives in `install.sh` (including `ffmpeg` `libx264` detection) and switched `qt6-tools-dev-tools` to lightweight `qdbus-qt6`.
 - Prebuilt `dist/` installs now automatically install all required runtime libraries (`freerdp3`, `kpipewire`, `qt6keychain`, `kf6*`, `ffmpeg`), verify ABI via `dist/BUNDLE_INFO.txt`, and verify zero missing `.so` files with `ldd`.
-- `install.sh` now offers LAN/VPN-only firewall rules (`ufw`/`firewalld`), generates a ready-to-use `Enhanced-KRdp.rdp` (`use multimon:i:1`, NLA), and `make-bundle.sh` includes a plain-language `README-FIRST.txt`.
+- `install.sh` now offers LAN/VPN-only firewall rules (`ufw`/`firewalld`), generates a ready-to-use `VoyagerRDP.rdp` (`use multimon:i:1`, NLA), and `make-bundle.sh` includes a plain-language `README-FIRST.txt`.
 
 ### Packaging
-- Added Kubuntu/Ubuntu 26.04 `.deb` builder (`packaging/make-deb.sh`) and per-user GUI/CLI setup wizard (`packaging/krdp-enhanced-setup`) with menu entry `Setup Enhanced KRdp`.
-- Added Arch Linux (`packaging/arch/PKGBUILD`) and Fedora (`packaging/fedora/enhanced-krdp.spec`) packaging recipes.
+- Added Kubuntu/Ubuntu 26.04 `.deb` builder (`packaging/make-deb.sh`) and per-user GUI/CLI setup wizard (`packaging/krdp-enhanced-setup`) with menu entry `Setup VoyagerRDP`.
+- Added Arch Linux (`packaging/arch/PKGBUILD`) and Fedora (`packaging/fedora/voyagerrdp.spec`) packaging recipes.
 - Verified bare `ubuntu:26.04` `.deb` and `.tar.gz` installs from scratch; fixed empty `apt` cache ABI check in `install.sh`.
 - Verified Arch (`makepkg`) and Fedora 43 (`rpmbuild`) package builds; added `qt6-qtbase-private-devel` and `freerdp` `BuildRequires` to Fedora spec and `-DCMAKE_SKIP_RPATH=ON` to Arch/Fedora recipes.
 

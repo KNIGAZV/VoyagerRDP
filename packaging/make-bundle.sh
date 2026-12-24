@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
-# Package a paired Enhanced KRdp release bundle (dist/ + BUNDLE_INFO.txt + SHA256SUMS + tarball).
+# Package a paired VoyagerRDP release bundle (dist/ + BUNDLE_INFO.txt + SHA256SUMS + tarball).
 # Usage: ./packaging/make-bundle.sh [build_bin_dir] [output_dir] [distro_label]
 set -euo pipefail
 
@@ -11,7 +11,7 @@ DISTRO_LABEL="${3:-Ubuntu/Kubuntu 26.04}"
 VERSION="${VERSION:-$(sed -n 's/^set(PROJECT_VERSION "\([^"]*\)").*/\1/p' "$REPO_DIR/CMakeLists.txt" | head -n1)}"
 VERSION="${VERSION:-0.1.0}"
 ARCH="$(uname -m)"
-PKG_NAME="enhanced-krdp-${VERSION}-linux-${ARCH}"
+PKG_NAME="voyagerrdp-${VERSION}-linux-${ARCH}"
 
 [[ -x "$BUILD_BIN/krdpserver" ]] || { echo "Error: missing executable $BUILD_BIN/krdpserver" >&2; exit 1; }
 compgen -G "$BUILD_BIN/libKRdp.so*" >/dev/null || { echo "Error: missing libKRdp.so* in $BUILD_BIN" >&2; exit 1; }
@@ -68,17 +68,17 @@ INFO_EOF
 
 # Plain-language quick guide right inside the unpacked release folder
 cat > "$STAGE/$PKG_NAME/README-FIRST.txt" << FIRST_EOF
-Enhanced KRdp (${VERSION}, ${DISTRO_LABEL}, ${ARCH})
+VoyagerRDP (${VERSION}, ${DISTRO_LABEL}, ${ARCH})
 =======================================================
 
 [RU] Как установить (простыми шагами):
 1. Распакуйте весь архив в любую папку (например, Загрузки).
-2. Дважды кликните "Install Enhanced KRdp.desktop".
+2. Дважды кликните "Install VoyagerRDP.desktop".
    Если KDE спросит о доверии/запуске — нажмите "Продолжить" / "Запустить".
    Либо откройте терминал в этой папке и выполните: bash install.sh
 3. Следуйте подсказкам: введите пароль системы (если нужно поставить пакеты),
    придумайте пароль для удалённого входа и согласитесь открыть порт для домашней сети.
-4. В конце появится готовый файл Enhanced-KRdp.rdp (в ~/.local/share/krdp/ и на Рабочем столе).
+4. В конце появится готовый файл VoyagerRDP.rdp (в ~/.local/share/krdp/ и на Рабочем столе).
    Скопируйте его на Windows-компьютер и запустите — все мониторы уже включены!
 
 Примечание: для подключения не из домашней сети используйте VPN (WireGuard / Tailscale).
@@ -86,11 +86,11 @@ Enhanced KRdp (${VERSION}, ${DISTRO_LABEL}, ${ARCH})
 
 [EN] Quick install:
 1. Unpack this archive to any folder.
-2. Double-click "Install Enhanced KRdp.desktop" (click Continue/Execute if KDE asks),
+2. Double-click "Install VoyagerRDP.desktop" (click Continue/Execute if KDE asks),
    or open a terminal here and run: bash install.sh
 3. Follow the prompts to install runtime dependencies, set your RDP password,
    and optionally open the port for private LAN/VPN subnets only.
-4. Copy the generated Enhanced-KRdp.rdp file to Windows and double-click it
+4. Copy the generated VoyagerRDP.rdp file to Windows and double-click it
    (multi-monitor and NLA are pre-enabled).
 
 Note: do not expose raw RDP to the public internet — use WireGuard / Tailscale / VPN.

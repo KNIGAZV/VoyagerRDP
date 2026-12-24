@@ -817,6 +817,7 @@ void VideoStream::Private::dropQueuedFrame(uint32_t id)
     pendingReset = true;
     std::lock_guard lock(pendingFramesMutex);
     pendingFrames.remove(id);
+    frameDelay = int(pendingFrames.size());
 }
 
 bool VideoStream::Private::sendGfxFrame(uint32_t id, RDPGFX_SURFACE_COMMAND *commands, int count)

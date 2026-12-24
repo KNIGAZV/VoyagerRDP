@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug in Enhanced KRdp
+description: Report a bug in VoyagerRDP
 labels: [bug]
 body:
   - type: textarea
