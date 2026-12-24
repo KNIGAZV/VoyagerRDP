@@ -410,6 +410,10 @@ RdpConnection::~RdpConnection()
     // run thread. Without this, thread.join() can deadlock when the
     // session is not in the Streaming state but the thread is still
     // blocked waiting for socket events.
+    d->forceClose.store(true);
+    if (d->socketHandle >= 0) {
+        ::shutdown(int(d->socketHandle), SHUT_RDWR);
+    }
     if (d->peer && d->peer->context) {
         d->peer->Close(d->peer);
     }
@@ -562,7 +566,9 @@ void RdpConnection::initialize()
     freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, true);
     freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, false);
     const QByteArray samFile = qgetenv("KRDP_SAM_FILE");
-    if (!samFile.isEmpty() && std::filesystem::exists(samFile.constData())) {
+    if (envFlagEnabled("KRDP_TLS_ONLY")) {
+        freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, false);
+    } else if (!samFile.isEmpty() && std::filesystem::exists(samFile.constData())) {
         freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, true);
         freerdp_settings_set_string(settings, FreeRDP_NtlmSamFile, samFile.constData());
     } else {

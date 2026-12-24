@@ -159,6 +159,15 @@ bool isFilterChainNode(const struct spa_dict *props)
     if (const char *smart = spa_dict_lookup(props, "filter.smart"); smart && std::strcmp(smart, "true") == 0) {
         return true;
     }
+    if (const char *passive = spa_dict_lookup(props, "node.passive"); passive && std::strcmp(passive, "true") == 0) {
+        return true;
+    }
+    if (const char *virt = spa_dict_lookup(props, "node.virtual"); virt && std::strcmp(virt, "true") == 0) {
+        return true;
+    }
+    if (const char *reg = spa_dict_lookup(props, "object.register"); reg && std::strcmp(reg, "false") == 0) {
+        return true;
+    }
     return false;
 }
 #endif
