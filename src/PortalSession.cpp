@@ -197,6 +197,10 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
             button = BTN_MIDDLE;
         } else if (me->button() == Qt::RightButton) {
             button = BTN_RIGHT;
+        } else if (me->button() == Qt::BackButton) {
+            button = BTN_SIDE;
+        } else if (me->button() == Qt::ForwardButton) {
+            button = BTN_EXTRA;
         } else {
             qCWarning(KRDP) << "Unsupported mouse button" << me->button();
             return;

@@ -351,6 +351,81 @@ public:
         }
     }
 
+    struct PendingNodeProbe {
+        Private *self = nullptr;
+        uint32_t id = SPA_ID_INVALID;
+        struct pw_node *node = nullptr;
+        struct spa_hook listener{};
+    };
+
+    static void onProbeNodeInfo(void *userdata, const struct pw_node_info *info)
+    {
+        auto *probe = static_cast<PendingNodeProbe *>(userdata);
+        if (!probe || !probe->self || !info) {
+            return;
+        }
+        auto *self = probe->self;
+        const uint32_t id = probe->id;
+        // Tear down probe listener/proxy after receiving the full property dict once.
+        spa_hook_remove(&probe->listener);
+        if (probe->node) {
+            pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(probe->node));
+            probe->node = nullptr;
+        }
+        const bool isFilter = isFilterChainNode(info->props);
+        const char *nodeName = info->props ? spa_dict_lookup(info->props, PW_KEY_NODE_NAME) : nullptr;
+        const bool isOurs = nodeName && QString::fromUtf8(nodeName).startsWith(QStringLiteral("krdp_audio_sink"));
+        auto it = self->pendingProbes.find(id);
+        if (it != self->pendingProbes.end()) {
+            self->pendingProbes.erase(it);
+        }
+        if (isFilter || isOurs) {
+            qCDebug(KRDP) << "Skipping virtual/filter audio stream node" << id << (nodeName ? nodeName : "");
+            return;
+        }
+        self->moveStreamLocked(id);
+    }
+
+    // Must be called while pwLoop is locked.
+    void inspectAndMoveStreamLocked(uint32_t streamId)
+    {
+        if (!pwRegistry || !redirectEnabled || closing.load(std::memory_order_acquire) || ourSinkSerial == 0) {
+            return;
+        }
+        if (movedStreamTargets.find(streamId) != movedStreamTargets.end() || pendingProbes.find(streamId) != pendingProbes.end()) {
+            return;
+        }
+        auto *node = static_cast<struct pw_node *>(pw_registry_bind(pwRegistry, streamId, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0));
+        if (!node) {
+            return;
+        }
+        auto probe = std::make_unique<PendingNodeProbe>();
+        probe->self = this;
+        probe->id = streamId;
+        probe->node = node;
+        static const struct pw_node_events nodeEvents = []() {
+            struct pw_node_events ev{};
+            ev.version = PW_VERSION_NODE_EVENTS;
+            ev.info = &Private::onProbeNodeInfo;
+            return ev;
+        }();
+        pw_node_add_listener(node, &probe->listener, &nodeEvents, probe.get());
+        pendingProbes.emplace(streamId, std::move(probe));
+    }
+
+    void clearPendingProbesLocked()
+    {
+        for (auto &[id, probe] : pendingProbes) {
+            (void)id;
+            if (probe && probe->node) {
+                spa_hook_remove(&probe->listener);
+                pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(probe->node));
+                probe->node = nullptr;
+            }
+        }
+        pendingProbes.clear();
+    }
+
     // Must be called while pwLoop is locked.
     void moveStreamLocked(uint32_t streamId)
     {
@@ -390,7 +465,7 @@ public:
         sourceRestoreCount = 0;
         applyDefaultSinkLocked("initial");
         for (const uint32_t streamId : movableStreamIds) {
-            moveStreamLocked(streamId);
+            inspectAndMoveStreamLocked(streamId);
         }
     }
 
@@ -417,6 +492,7 @@ public:
                 pw_metadata_set_property(defaultMetadata, streamId, "target.object", nullptr, nullptr);
             }
         }
+        clearPendingProbesLocked();
         if (switchedDefaultSink || restoredSourceToOriginal || !movedStreamTargets.empty()) {
             syncCoreLocked(1);
         }
@@ -555,6 +631,14 @@ public:
             self->ourSinkSerial = 0;
         }
         self->movableStreamIds.erase(std::remove(self->movableStreamIds.begin(), self->movableStreamIds.end(), id), self->movableStreamIds.end());
+        if (auto it = self->pendingProbes.find(id); it != self->pendingProbes.end()) {
+            if (it->second && it->second->node) {
+                spa_hook_remove(&it->second->listener);
+                pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(it->second->node));
+                it->second->node = nullptr;
+            }
+            self->pendingProbes.erase(it);
+        }
         self->movedStreamTargets.erase(id);
         self->streamTargetMeta.erase(id);
     }
@@ -973,6 +1057,7 @@ public:
     int sourceRestoreCount = 0;
 
     std::vector<uint32_t> movableStreamIds;
+    std::map<uint32_t, std::unique_ptr<PendingNodeProbe>> pendingProbes;
     std::map<uint32_t, SavedTargetMeta> streamTargetMeta;
     std::map<uint32_t, SavedTargetMeta> movedStreamTargets;
 #endif
