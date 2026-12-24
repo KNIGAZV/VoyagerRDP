@@ -1096,6 +1096,18 @@ bool VideoStream::enabled() const
     return d->enabled;
 }
 
+void VideoStream::requestRefresh()
+{
+    d->pendingReset = true;
+    {
+        std::lock_guard lock(d->pendingFramesMutex);
+        d->pendingFrames.clear();
+        d->frameDelay = 0;
+        d->ackSuspended = false;
+    }
+    d->frameReady.notify_one();
+}
+
 void VideoStream::setEnabled(bool enabled)
 {
     if (d->enabled == enabled) {
@@ -1103,6 +1115,9 @@ void VideoStream::setEnabled(bool enabled)
     }
 
     d->enabled = enabled;
+    if (enabled) {
+        requestRefresh();
+    }
     Q_EMIT enabledChanged();
 }
 

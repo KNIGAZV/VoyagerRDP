@@ -254,6 +254,16 @@ BOOL suppressOutput(rdpContext *context, uint8_t allow, const RECTANGLE_16 *)
     return FALSE;
 }
 
+BOOL refreshRect(rdpContext *context, uint8_t count, const RECTANGLE_16 *areas)
+{
+    auto peerContext = reinterpret_cast<PeerContext *>(context);
+    if (peerContext->connection->onRefreshRect(count, areas)) {
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
 void handleDispMonitorLayout(RdpConnection *conn, const QSize &size, uint32_t desktopScale, uint32_t deviceScale)
 {
     if (!conn) return;
@@ -617,6 +627,7 @@ void RdpConnection::initialize()
     d->peer->PostConnect = peerPostConnect;
 
     d->peer->context->update->SuppressOutput = suppressOutput;
+    d->peer->context->update->RefreshRect = refreshRect;
 
     d->inputHandler->initialize(d->peer->context->input);
     context->inputHandler = d->inputHandler.get();
@@ -742,8 +753,10 @@ void RdpConnection::run(std::stop_token stopToken)
                         }
                     }
                 }
-                d->videoStream->setEnabled(true);
-                setState(State::Streaming);
+                if (d->state != State::Streaming) {
+                    d->videoStream->setEnabled(true);
+                    setState(State::Streaming);
+                }
             }
         }
 
@@ -910,7 +923,19 @@ bool RdpConnection::onClose()
 
 bool RdpConnection::onSuppressOutput(uint8_t allow)
 {
-    d->videoStream->setEnabled(allow != 0);
+    qCInfo(KRDP) << "SuppressOutput allow=" << allow;
+    const bool enable = (allow != 0);
+    if (enable) {
+        d->videoStream->requestRefresh();
+    }
+    d->videoStream->setEnabled(enable);
+    return true;
+}
+
+bool RdpConnection::onRefreshRect(uint8_t count, const RECTANGLE_16 * /*areas*/)
+{
+    qCInfo(KRDP) << "RefreshRect count=" << count;
+    d->videoStream->requestRefresh();
     return true;
 }
 

@@ -68,6 +68,7 @@ public:
      * will be updated based on the current state of the VideoStream.
      */
     void reset();
+    void requestRefresh();
     QPointF mapInput(QPointF point) const;
 
     /**

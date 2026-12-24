@@ -111,6 +111,7 @@ private:
     friend BOOL peerActivate(freerdp_peer *);
     friend BOOL peerPostConnect(freerdp_peer *);
     friend BOOL suppressOutput(rdpContext *, uint8_t, const RECTANGLE_16 *);
+    friend BOOL refreshRect(rdpContext *, uint8_t, const RECTANGLE_16 *);
 
     friend class Cursor;
     friend class VideoStream;
@@ -133,6 +134,7 @@ private:
     bool onPostConnect();
     bool onClose();
     bool onSuppressOutput(uint8_t allow);
+    bool onRefreshRect(uint8_t count, const RECTANGLE_16 *areas);
 
     class Private;
     const std::unique_ptr<Private> d;
