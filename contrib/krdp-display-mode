@@ -568,9 +568,9 @@ def _apply_enable_outputs(entries: list[dict]) -> tuple[list[str], list[str], st
             args.append(f"output.{name}.priority.{p['priority']}")
         if p.get("rotation") and p["rotation"] != "none":
             args.append(f"output.{name}.rotation.{p['rotation']}")
-        dim_val = str(p.get("dimming", "")).strip()
-        if dim_val.isdigit() and 0 <= int(dim_val) <= 100:
-            args.append(f"output.{name}.dimming.{dim_val}")
+        # Never restore transient PowerDevil idle dimming (e.g. 30% captured while
+        # locked or idle); user brightness lives in the separate brightness control.
+        args.append(f"output.{name}.dimming.100")
         restored_names.append(name)
     if not restored_names:
         return [], [], ""
