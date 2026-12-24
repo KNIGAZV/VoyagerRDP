@@ -21,7 +21,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <QDBusConnection>
+#include <QDBusInterface>
+#include <QDBusReply>
 #include <QHostAddress>
+#include <QMetaObject>
 #include <QStandardPaths>
 #include <QTcpSocket>
 #include <QThread>
@@ -123,6 +127,45 @@ out_fail:
     free(response);
     *resp = NULL;
     return pam_status;
+}
+
+static bool envFlagEnabled(const char *name)
+{
+    const QByteArray raw = qgetenv(name).trimmed().toLower();
+    return raw == "1" || raw == "true" || raw == "yes" || raw == "on";
+}
+
+static bool ensureScreenLockedForTlsLogin(RdpConnection *conn)
+{
+    bool locked = false;
+    QMetaObject::invokeMethod(
+        conn,
+        [&locked]() {
+            QDBusInterface ss(QStringLiteral("org.freedesktop.ScreenSaver"),
+                              QStringLiteral("/ScreenSaver"),
+                              QStringLiteral("org.freedesktop.ScreenSaver"),
+                              QDBusConnection::sessionBus());
+            if (!ss.isValid()) {
+                qCWarning(KRDP) << "TLS lockscreen auth: org.freedesktop.ScreenSaver interface unavailable";
+                return;
+            }
+            QDBusReply<bool> active = ss.call(QStringLiteral("GetActive"));
+            if (active.isValid() && active.value()) {
+                locked = true;
+                return;
+            }
+            ss.call(QStringLiteral("Lock"));
+            for (int i = 0; i < 20; ++i) {
+                QThread::msleep(100);
+                active = ss.call(QStringLiteral("GetActive"));
+                if (active.isValid() && active.value()) {
+                    locked = true;
+                    return;
+                }
+            }
+        },
+        Qt::BlockingQueuedConnection);
+    return locked;
 }
 
 static int pamAuthenticate(const QString &user, const QString &password)
@@ -805,6 +848,15 @@ bool RdpConnection::onPostConnect()
     if (((selectedProto & 0x00000002u) != 0) && !qgetenv("KRDP_SAM_FILE").isEmpty()) {
         qCInfo(KRDP) << "NLA authentication succeeded for user" << username;
         return true;
+    }
+
+    if ((selectedProto & 0x00000002u) == 0 && (selectedProto & 0x00000001u) != 0 && envFlagEnabled("KRDP_TLS_LOCKSCREEN_AUTH")) {
+        if (ensureScreenLockedForTlsLogin(this)) {
+            qCInfo(KRDP) << "TLS lockscreen auth: screen is locked, handing off login to KDE lock screen";
+            return true;
+        }
+        qCWarning(KRDP) << "TLS lockscreen auth: failed to confirm screen lock — rejecting connection";
+        return false;
     }
 
     if (d->server->usePAMAuthentication()) {
