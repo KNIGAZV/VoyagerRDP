@@ -1706,8 +1706,10 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
         // from clients that send high-resolution wheel values
         // (e.g. Microsoft Remote Desktop).
         if (d->uinput.isActive()) {
+            // InputHandler follows wl_pointer::axis polarity (positive Y = down),
+            // whereas Linux evdev REL_WHEEL/REL_WHEEL_HI_RES uses positive Y = up.
             const QPoint angle = we->angleDelta();
-            d->uinput.sendWheel(angle.x(), angle.y());
+            d->uinput.sendWheel(angle.x(), -angle.y());
         } else {
             if (delta.y() != 0) {
                 d->remoteInterface->axis(WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta.y()));
