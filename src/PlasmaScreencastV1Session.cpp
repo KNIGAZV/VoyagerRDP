@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
 #include "PlasmaScreencastV1Session.h"
+#include "UInputInjector.h"
 
 #include <QClipboard>
 #include <QDBusConnection>
@@ -425,6 +426,9 @@ public:
         m_lastRemoteKeyMs = QDateTime::currentMSecsSinceEpoch();
     }
 
+    void addRemoteUInput() { ++m_uinputSessions; }
+    void removeRemoteUInput() { m_uinputSessions = std::max(0, m_uinputSessions - 1); }
+
     // Activity ages are compared against fixed windows; a missing timestamp
     // maps to an age older than any window so the unlock heuristics behave
     // exactly as before.
@@ -472,8 +476,12 @@ private Q_SLOTS:
         const qint64 physAnyAge = activityAgeMs(now, m_lastPhysicalInputMs);
         const qint64 remoteKeyAge = activityAgeMs(now, m_lastRemoteKeyMs);
 
-        const bool localUnlock = (physKeyAge <= kLocalUnlockWindowMs)
-            || (physAnyAge <= kLocalUnlockWindowMs && remoteKeyAge > kRemoteKeyGraceMs);
+        const bool remoteKeyRecent = (remoteKeyAge <= kRemoteKeyGraceMs);
+        // When remote input flows through /dev/uinput, remappers like keyd
+        // echo remote keys via an allowed virtual keyboard device.
+        const bool localUnlock = (m_uinputSessions > 0)
+            ? (!remoteKeyRecent && (physKeyAge <= kLocalUnlockWindowMs || physAnyAge <= kLocalUnlockWindowMs))
+            : ((physKeyAge <= kLocalUnlockWindowMs) || (physAnyAge <= kLocalUnlockWindowMs && !remoteKeyRecent));
         if (!localUnlock) {
             qCInfo(KRDP) << "LocalTakeoverMonitor: remote unlock detected (physKeyAgeMs=" << physKeyAge
                          << "physAnyAgeMs=" << physAnyAge << "remoteKeyAgeMs=" << remoteKeyAge << ") — keeping RDP session(s)";
@@ -768,6 +776,7 @@ private:
 
     bool m_initialized = false;
     bool m_screenLocked = false;
+    int m_uinputSessions = 0;
     bool m_warnedPerm = false;
     bool m_warnedMissingHelper = false;
     QTimer *m_rescanTimer = nullptr;
@@ -795,6 +804,7 @@ public:
     QSize lastClientReqSize;
     bool ignoreNextClipboardChange = false;
     FakeInput *remoteInterface = nullptr;
+    UInputInjector uinput;
 
     bool dynamicVirtualMode = false;
     bool virtualExclusive = false;
@@ -974,6 +984,9 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
         acquirePowerInhibit();
     }
     d->remoteInterface = new FakeInput();
+    if (d->uinput.initialize()) {
+        LocalTakeoverMonitor::instance().addRemoteUInput();
+    }
     connect(KSystemClipboard::instance(), &KSystemClipboard::changed, this, [this](QClipboard::Mode mode) {
         if (mode != QClipboard::Clipboard) {
             return;
@@ -1000,6 +1013,10 @@ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
     LocalTakeoverMonitor::instance().unregisterSession(this);
     if (d->resizeDebounce) {
         d->resizeDebounce->stop();
+    }
+    if (d->uinput.isActive()) {
+        d->uinput.close();
+        LocalTakeoverMonitor::instance().removeRemoteUInput();
     }
     if (d->remoteInterface && d->remoteInterface->isActive()) {
         for (auto keycode : {KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA}) {
@@ -1555,7 +1572,19 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
             qCInfo(KRDP) << "First pointer input raw=" << pos << "mapped=" << QPointF(d->origin.x() + x, d->origin.y() + y)
                          << "size=" << size() << "logical=" << logicalSize() << "origin=" << d->origin << "fiActive=" << d->remoteInterface->isActive();
         }
-        d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(d->origin.x()+x),wl_fixed_from_double(d->origin.y()+y));
+        const QPointF absPos(d->origin.x() + x, d->origin.y() + y);
+        if (d->uinput.isActive()) {
+            QRect workspace;
+            for (const QRect &r : d->screens) {
+                workspace = workspace.isEmpty() ? r : workspace.united(r);
+            }
+            if (workspace.isEmpty()) {
+                workspace = QRect(d->origin, logicalSize());
+            }
+            d->uinput.movePointerAbsolute(absPos, workspace);
+        } else {
+            d->remoteInterface->pointer_motion_absolute(wl_fixed_from_double(absPos.x()), wl_fixed_from_double(absPos.y()));
+        }
     };
     switch (event->type()) {
     case QEvent::MouseButtonPress:
@@ -1581,7 +1610,11 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
         if (state) {
             LocalTakeoverMonitor::instance().noteRemoteInput(false);
         }
-        d->remoteInterface->button(button, state);
+        if (d->uinput.isActive()) {
+            d->uinput.sendMouseButton(button, state != 0);
+        } else {
+            d->remoteInterface->button(button, state);
+        }
         break;
     }
     case QEvent::MouseMove: {
@@ -1597,11 +1630,16 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
         // degrees by InputHandler, preserving sub-notch precision
         // from clients that send high-resolution wheel values
         // (e.g. Microsoft Remote Desktop).
-        if (delta.y() != 0) {
-            d->remoteInterface->axis(WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta.y()));
-        }
-        if (delta.x() != 0) {
-            d->remoteInterface->axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(delta.x()));
+        if (d->uinput.isActive()) {
+            const QPoint angle = we->angleDelta();
+            d->uinput.sendWheel(angle.x(), angle.y());
+        } else {
+            if (delta.y() != 0) {
+                d->remoteInterface->axis(WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta.y()));
+            }
+            if (delta.x() != 0) {
+                d->remoteInterface->axis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(delta.x()));
+            }
         }
         break;
     }
@@ -1614,7 +1652,11 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
         }
 
         if (ke->nativeScanCode()) {
-            d->remoteInterface->keyboard_key(ke->nativeScanCode(), state);
+            if (d->uinput.isActive()) {
+                d->uinput.sendKey(int(ke->nativeScanCode()), state != 0);
+            } else {
+                d->remoteInterface->keyboard_key(ke->nativeScanCode(), state);
+            }
         } else {
             auto keycode = Xkb::self()->keycodeFromKeysym(ke->nativeVirtualKey());
             if (!keycode) {
@@ -1633,7 +1675,11 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
             }
 
             auto sendKey = [this, state](int keycode) {
-                d->remoteInterface->keyboard_key(keycode, state);
+                if (d->uinput.isActive()) {
+                    d->uinput.sendKey(keycode, state != 0);
+                } else {
+                    d->remoteInterface->keyboard_key(keycode, state);
+                }
             };
             auto sendMod = [&]() {
                 switch (keycode->level) {

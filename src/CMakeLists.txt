@@ -27,7 +27,7 @@ if (BUILD_PLASMA_SESSION)
         ${Wayland_DATADIR}/wayland.xml
         ${private_code_option}
     )
-    target_sources(KRdp PRIVATE screencasting.cpp PlasmaScreencastV1Session.cpp)
+    target_sources(KRdp PRIVATE screencasting.cpp PlasmaScreencastV1Session.cpp UInputInjector.cpp UInputInjector.h)
 endif()
 
 target_sources(KRdp PRIVATE
