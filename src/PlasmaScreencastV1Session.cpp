@@ -983,14 +983,14 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
             return;
         }
         auto data = KSystemClipboard::instance()->mimeData(mode);
-        if (!data) {
+        if (!data || !data->hasText()) {
             return;
         }
+        // RDP Clipboard only supports CF_UNICODETEXT; reading unrelated MIME types
+        // (such as image/* from Wayland screenshot tools) synchronously blocks the
+        // Qt main thread on DataControlOffer pipe timeouts.
         auto newData = new QMimeData();
-        const auto formats = data->formats();
-        for (const auto &format : formats) {
-            newData->setData(format, data->data(format));
-        }
+        newData->setText(data->text());
         Q_EMIT clipboardDataChanged(newData);
     });
 }

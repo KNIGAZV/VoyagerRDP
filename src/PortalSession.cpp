@@ -125,19 +125,14 @@ PortalSession::PortalSession()
         }
 
         auto data = KSystemClipboard::instance()->mimeData(mode);
-        if (!data) {
+        if (!data || !data->hasText()) {
             return;
         }
 
-        // KSystemClipboard takes ownership of any QMimeData passed to it but
-        // does not relinquish ownership over anything it returns. So manually
-        // copy over the contents to a new instance of QMimeData so we can keep
-        // the semantics the same.
+        // RDP Clipboard only supports CF_UNICODETEXT; avoid synchronous reads of
+        // unrelated MIME types (e.g. image/*) that stall the Qt main thread.
         auto newData = new QMimeData();
-        const auto formats = data->formats();
-        for (auto format : formats) {
-            newData->setData(format, data->data(format));
-        }
+        newData->setText(data->text());
 
         Q_EMIT clipboardDataChanged(newData);
     });

@@ -184,7 +184,7 @@ std::unique_ptr<QMimeData> Clipboard::getClipboard() const
 
 void Clipboard::sendServerData()
 {
-    if (!d->serverData || !d->enabled.load() || !d->clipContext) {
+    if (!d->serverData || !d->serverData->hasText() || !d->enabled.load() || !d->clipContext) {
         return;
     }
 
@@ -246,7 +246,7 @@ uint32_t Clipboard::Private::onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA
         return CHANNEL_RC_OK;
     }
 
-    if (!serverData || formatDataRequest->requestedFormatId != CF_UNICODETEXT) {
+    if (!serverData || !serverData->hasText() || formatDataRequest->requestedFormatId != CF_UNICODETEXT) {
         CLIPRDR_FORMAT_DATA_RESPONSE response = {};
         response.common.msgType = CB_FORMAT_DATA_RESPONSE;
         response.common.msgFlags = CB_RESPONSE_FAIL;
