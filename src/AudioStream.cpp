@@ -34,7 +34,9 @@
 #include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/param/props.h>
 #include <spa/pod/builder.h>
+#include <spa/pod/parser.h>
 #endif
 
 #include "PeerContext_p.h"
@@ -47,7 +49,28 @@ namespace KRdp
 namespace
 {
 
-std::atomic<uint64_t> s_sinkSeq{1};
+std::mutex s_sinkNameMutex;
+std::vector<int> s_activeSinkSlots;
+
+int acquireSinkSlot()
+{
+    std::lock_guard<std::mutex> lock(s_sinkNameMutex);
+    int slot = 1;
+    while (std::find(s_activeSinkSlots.begin(), s_activeSinkSlots.end(), slot) != s_activeSinkSlots.end()) {
+        ++slot;
+    }
+    s_activeSinkSlots.push_back(slot);
+    return slot;
+}
+
+void releaseSinkSlot(int slot)
+{
+    if (slot <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(s_sinkNameMutex);
+    s_activeSinkSlots.erase(std::remove(s_activeSinkSlots.begin(), s_activeSinkSlots.end(), slot), s_activeSinkSlots.end());
+}
 
 bool envTruthy(const char *name, bool defaultValue)
 {
@@ -163,9 +186,6 @@ bool isFilterChainNode(const struct spa_dict *props)
         return true;
     }
     if (const char *virt = spa_dict_lookup(props, "node.virtual"); virt && std::strcmp(virt, "true") == 0) {
-        return true;
-    }
-    if (const char *reg = spa_dict_lookup(props, "object.register"); reg && std::strcmp(reg, "false") == 0) {
         return true;
     }
     return false;
@@ -446,6 +466,154 @@ public:
         }
     }
 
+    struct SinkVolumeProbe {
+        Private *self = nullptr;
+        struct pw_node *node = nullptr;
+        struct spa_hook listener{};
+        bool gotProps = false;
+        bool hasMute = false;
+        bool mute = false;
+        bool hasVolume = false;
+        float volume = 1.0f;
+        std::vector<float> channelVolumes;
+    };
+
+    static void onSinkVolumeParam(void *userdata, int seq, uint32_t id, uint32_t index, uint32_t next, const struct spa_pod *param)
+    {
+        (void)seq;
+        (void)index;
+        (void)next;
+        auto *probe = static_cast<SinkVolumeProbe *>(userdata);
+        if (!probe || id != SPA_PARAM_Props || !param || probe->gotProps) {
+            return;
+        }
+        bool muteVal = false;
+        float volVal = 1.0f;
+        const struct spa_pod *chVolsPod = nullptr;
+        const int parsed = spa_pod_parse_object(
+            param,
+            SPA_TYPE_OBJECT_Props, nullptr,
+            SPA_PROP_mute, SPA_POD_OPT_Bool(&muteVal),
+            SPA_PROP_volume, SPA_POD_OPT_Float(&volVal),
+            SPA_PROP_channelVolumes, SPA_POD_OPT_Pod(&chVolsPod));
+        if (parsed < 0) {
+            return;
+        }
+        // Check which keys were actually present via iterator.
+        const auto *obj = reinterpret_cast<const struct spa_pod_object *>(param);
+        struct spa_pod_prop *prop = nullptr;
+        SPA_POD_OBJECT_FOREACH(obj, prop) {
+            if (prop->key == SPA_PROP_mute && spa_pod_is_bool(&prop->value)) {
+                bool b = false;
+                if (spa_pod_get_bool(&prop->value, &b) == 0) {
+                    probe->hasMute = true;
+                    probe->mute = b;
+                }
+            } else if (prop->key == SPA_PROP_volume && spa_pod_is_float(&prop->value)) {
+                float f = 1.0f;
+                if (spa_pod_get_float(&prop->value, &f) == 0) {
+                    probe->hasVolume = true;
+                    probe->volume = std::clamp(f, 0.0f, 1.5f);
+                }
+            } else if (prop->key == SPA_PROP_channelVolumes && chVolsPod == &prop->value) {
+                uint32_t nVals = 0;
+                uint32_t elemSize = 0;
+                uint32_t elemType = 0;
+                const auto *arr = static_cast<const float *>(spa_pod_get_array_full(&prop->value, &nVals, &elemSize, &elemType));
+                if (arr && elemType == SPA_TYPE_Float && elemSize == sizeof(float) && nVals > 0 && nVals <= 16) {
+                    probe->channelVolumes.clear();
+                    probe->channelVolumes.reserve(nVals);
+                    for (uint32_t i = 0; i < nVals; ++i) {
+                        probe->channelVolumes.push_back(std::clamp(arr[i], 0.0f, 1.5f));
+                    }
+                }
+            }
+        }
+        probe->gotProps = true;
+    }
+
+    // Must be called while pwLoop is locked.
+    void syncVolumeFromPreviousSinkLocked()
+    {
+        if (!pwRegistry || !pwStream) {
+            return;
+        }
+        QString targetName = previousDefaultSink;
+        if (targetName.isEmpty() || targetName.startsWith(QStringLiteral("krdp_audio_sink"))) {
+            targetName = configuredDefaultSink;
+        }
+        if (targetName.isEmpty() || targetName.startsWith(QStringLiteral("krdp_audio_sink"))) {
+            return;
+        }
+        auto it = sinkNodeIdsByName.find(targetName);
+        if (it == sinkNodeIdsByName.end() || it->second == SPA_ID_INVALID) {
+            return;
+        }
+        auto *node = static_cast<struct pw_node *>(pw_registry_bind(pwRegistry, it->second, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0));
+        if (!node) {
+            return;
+        }
+        SinkVolumeProbe probe{};
+        probe.self = this;
+        probe.node = node;
+        static const struct pw_node_events ev = []() {
+            struct pw_node_events e{};
+            e.version = PW_VERSION_NODE_EVENTS;
+            e.param = &Private::onSinkVolumeParam;
+            return e;
+        }();
+        pw_node_add_listener(node, &probe.listener, &ev, &probe);
+        pw_node_enum_params(node, 0, SPA_PARAM_Props, 0, 1, nullptr);
+        syncCoreLocked(1);
+        spa_hook_remove(&probe.listener);
+        pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(node));
+
+        if (!probe.gotProps || (!probe.hasMute && !probe.hasVolume && probe.channelVolumes.empty())) {
+            return;
+        }
+        // Build SPA_PARAM_Props matching our stream channel count.
+        const uint32_t outCh = std::max<uint32_t>(1, srcFormat.nChannels);
+        std::vector<float> outVols;
+        if (!probe.channelVolumes.empty()) {
+            if (probe.channelVolumes.size() == outCh) {
+                outVols = probe.channelVolumes;
+            } else {
+                float sum = 0.0f;
+                for (float v : probe.channelVolumes) {
+                    sum += v;
+                }
+                const float avg = sum / static_cast<float>(probe.channelVolumes.size());
+                outVols.assign(outCh, avg);
+            }
+        } else if (probe.hasVolume) {
+            outVols.assign(outCh, probe.volume);
+        }
+
+        uint8_t podBuf[512];
+        struct spa_pod_builder b = SPA_POD_BUILDER_INIT(podBuf, sizeof(podBuf));
+        struct spa_pod_frame frame{};
+        spa_pod_builder_push_object(&b, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+        if (probe.hasMute) {
+            spa_pod_builder_prop(&b, SPA_PROP_mute, 0);
+            spa_pod_builder_bool(&b, probe.mute);
+        }
+        if (!outVols.empty()) {
+            spa_pod_builder_prop(&b, SPA_PROP_channelVolumes, 0);
+            spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, static_cast<uint32_t>(outVols.size()), outVols.data());
+        }
+        const auto *propsPod = static_cast<const struct spa_pod *>(spa_pod_builder_pop(&b, &frame));
+        if (propsPod) {
+            const int rc = pw_stream_set_param(pwStream, SPA_PARAM_Props, propsPod);
+            if (rc >= 0) {
+                qCInfo(KRDP) << "Inherited initial audio volume from" << targetName
+                             << "mute=" << probe.mute
+                             << "ch0=" << (outVols.empty() ? -1.0f : outVols[0]);
+            } else {
+                qCWarning(KRDP) << "pw_stream_set_param(SPA_PARAM_Props) failed rc=" << rc;
+            }
+        }
+    }
+
     // Must be called while pwLoop is locked.
     void applyInitialRedirectLocked()
     {
@@ -455,8 +623,11 @@ public:
         if (previousDefaultSink.isEmpty() && !configuredDefaultSink.isEmpty() && !configuredDefaultSink.startsWith(QStringLiteral("krdp_audio_sink"))) {
             previousDefaultSink = configuredDefaultSink;
         }
-        if (previousDefaultSource.isEmpty() && !configuredDefaultSource.isEmpty() && !configuredDefaultSource.startsWith(QStringLiteral("krdp_audio_sink"))) {
-            previousDefaultSource = configuredDefaultSource;
+        if (!configuredDefaultSource.isEmpty() && !configuredDefaultSource.startsWith(QStringLiteral("krdp_audio_sink"))) {
+            if (previousDefaultSource.isEmpty()
+                || (!sourceNodeIdsByName.empty() && sourceNodeIdsByName.find(previousDefaultSource) == sourceNodeIdsByName.end())) {
+                previousDefaultSource = configuredDefaultSource;
+            }
         }
         initialRedirectDone = true;
         // Event-driven guard window only for WirePlumber startup recomputation right after node creation.
@@ -542,7 +713,8 @@ public:
             } else if (std::strcmp(key, "default.audio.source") == 0) {
                 const QString name = parseJsonNodeName(value);
                 self->currentDefaultSource = name;
-                if (self->previousDefaultSource.isEmpty() && !name.isEmpty() && !name.startsWith(QStringLiteral("krdp_audio_sink"))) {
+                if (self->previousDefaultSource.isEmpty() && !name.isEmpty() && !name.startsWith(QStringLiteral("krdp_audio_sink"))
+                    && (self->sourceNodeIdsByName.empty() || self->sourceNodeIdsByName.find(name) != self->sourceNodeIdsByName.end())) {
                     self->previousDefaultSource = name;
                 }
                 // Prevent WirePlumber from switching the default mic to our virtual sink monitor.
@@ -603,6 +775,14 @@ public:
                 qCDebug(KRDP) << "PipeWire registry resolved virtual sink id=" << self->ourSinkId << "serial=" << self->ourSinkSerial;
                 return;
             }
+            if (mediaClass && std::strcmp(mediaClass, "Audio/Sink") == 0 && nodeName && nodeName[0] != 0) {
+                self->sinkNodeIdsByName[QString::fromUtf8(nodeName)] = id;
+                return;
+            }
+            if (mediaClass && std::strcmp(mediaClass, "Audio/Source") == 0 && nodeName && nodeName[0] != 0) {
+                self->sourceNodeIdsByName[QString::fromUtf8(nodeName)] = id;
+                return;
+            }
             if (mediaClass && std::strcmp(mediaClass, "Stream/Output/Audio") == 0 && !isFilterChainNode(props)) {
                 if (nodeName && (QString::fromUtf8(nodeName).startsWith(QStringLiteral("krdp_audio_sink")))) {
                     return;
@@ -641,6 +821,20 @@ public:
         }
         self->movedStreamTargets.erase(id);
         self->streamTargetMeta.erase(id);
+        for (auto it = self->sinkNodeIdsByName.begin(); it != self->sinkNodeIdsByName.end();) {
+            if (it->second == id) {
+                it = self->sinkNodeIdsByName.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = self->sourceNodeIdsByName.begin(); it != self->sourceNodeIdsByName.end();) {
+            if (it->second == id) {
+                it = self->sourceNodeIdsByName.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     static void onPwStreamStateChanged(void *userdata, enum pw_stream_state oldState, enum pw_stream_state newState, const char *error)
@@ -697,8 +891,12 @@ public:
         const QByteArray overrideName = qgetenv("KRDP_AUDIO_SINK_NAME").trimmed();
         if (!overrideName.isEmpty()) {
             sinkName = QString::fromUtf8(overrideName);
+            sinkSlot = 0;
         } else {
-            sinkName = QStringLiteral("krdp_audio_sink_%1_%2").arg(getpid()).arg(s_sinkSeq.fetch_add(1));
+            sinkSlot = acquireSinkSlot();
+            sinkName = (sinkSlot == 1)
+                ? QStringLiteral("krdp_audio_sink")
+                : QStringLiteral("krdp_audio_sink_%1").arg(sinkSlot);
         }
         const QByteArray sinkNameUtf8 = sinkName.toUtf8();
         const QByteArray latencyProp = QStringLiteral("%1/%2").arg(chunkFrames).arg(srcFormat.nSamplesPerSec).toUtf8();
@@ -825,6 +1023,7 @@ public:
                      << srcFormat.nSamplesPerSec << "Hz" << srcFormat.nChannels << "ch"
                      << "(id=" << ourSinkId << "serial=" << ourSinkSerial << ")";
 
+        syncVolumeFromPreviousSinkLocked();
         if (redirectEnabled) {
             applyInitialRedirectLocked();
         }
@@ -868,6 +1067,10 @@ public:
         if (pwLoop) {
             pw_thread_loop_destroy(pwLoop);
             pwLoop = nullptr;
+        }
+        if (sinkSlot > 0) {
+            releaseSinkSlot(sinkSlot);
+            sinkSlot = 0;
         }
     }
 #else
@@ -1019,6 +1222,7 @@ public:
     int64_t lastWarnMs = 0;
 
     QString sinkName;
+    int sinkSlot = 0;
     bool redirectEnabled = true;
 
 #ifdef HAVE_PIPEWIRE_AUDIO
@@ -1056,6 +1260,8 @@ public:
     int sinkReapplyCount = 0;
     int sourceRestoreCount = 0;
 
+    std::map<QString, uint32_t> sinkNodeIdsByName;
+    std::map<QString, uint32_t> sourceNodeIdsByName;
     std::vector<uint32_t> movableStreamIds;
     std::map<uint32_t, std::unique_ptr<PendingNodeProbe>> pendingProbes;
     std::map<uint32_t, SavedTargetMeta> streamTargetMeta;
