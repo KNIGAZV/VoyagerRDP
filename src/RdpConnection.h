@@ -60,6 +60,7 @@ public:
               ///  like client disconnect.
         VideoInitFailed, ///< VideoStream failed to initialize.
         LocalTakeover, ///< Disconnected because local console user unlocked the session.
+        ReplacedByNewConnection, ///< Disconnected because a new client authenticated in single-client mode.
     };
 
     /**
@@ -79,6 +80,7 @@ public:
     Q_SIGNAL void stateChanged(State newState);
     Q_SIGNAL void displayLayoutChanged(const QSize &size, uint32_t desktopScale, uint32_t deviceScale);
     Q_SIGNAL void touchEvent(uint32_t contactId, int action, const QPointF &position);
+    Q_SIGNAL void replacedByNewConnection();
 
     /**
      * Close the connection

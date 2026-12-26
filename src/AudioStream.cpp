@@ -168,6 +168,51 @@ QByteArray encodeJsonNodeName(const QString &name)
     return QJsonDocument(QJsonObject{{QStringLiteral("name"), name}}).toJson(QJsonDocument::Compact);
 }
 
+QString parseFilterSmartTargetNodeName(const char *rawValue)
+{
+    if (!rawValue || rawValue[0] == 0) {
+        return {};
+    }
+    const QString raw = QString::fromUtf8(rawValue).trimmed();
+    if (raw.isEmpty()) {
+        return {};
+    }
+    // Support both relaxed SPA JSON ({ node.name = "..." }) and strict JSON ({"node.name": "..."}).
+    const QString key = QStringLiteral("node.name");
+    int idx = raw.indexOf(key);
+    if (idx < 0) {
+        return {};
+    }
+    idx += key.size();
+    while (idx < raw.size() && (raw[idx].isSpace() || raw[idx] == QLatin1Char('"') || raw[idx] == QLatin1Char('\''))) {
+        ++idx;
+    }
+    if (idx >= raw.size() || (raw[idx] != QLatin1Char('=') && raw[idx] != QLatin1Char(':'))) {
+        return {};
+    }
+    ++idx;
+    while (idx < raw.size() && raw[idx].isSpace()) {
+        ++idx;
+    }
+    if (idx >= raw.size()) {
+        return {};
+    }
+    const QChar quote = (raw[idx] == QLatin1Char('"') || raw[idx] == QLatin1Char('\'')) ? raw[idx++] : QChar();
+    int end = idx;
+    while (end < raw.size()) {
+        const QChar ch = raw[end];
+        if (!quote.isNull()) {
+            if (ch == quote) {
+                break;
+            }
+        } else if (ch.isSpace() || ch == QLatin1Char('}') || ch == QLatin1Char(',') || ch == QLatin1Char(';')) {
+            break;
+        }
+        ++end;
+    }
+    return raw.mid(idx, end - idx).trimmed();
+}
+
 bool isFilterChainNode(const struct spa_dict *props)
 {
     if (!props) {
@@ -470,6 +515,10 @@ public:
         Private *self = nullptr;
         struct pw_node *node = nullptr;
         struct spa_hook listener{};
+        bool gotInfo = false;
+        bool isSmartFilter = false;
+        QString smartTargetName;
+        uint32_t driverId = SPA_ID_INVALID;
         bool gotProps = false;
         bool hasMute = false;
         bool mute = false;
@@ -477,6 +526,31 @@ public:
         float volume = 1.0f;
         std::vector<float> channelVolumes;
     };
+
+    static void onSinkVolumeNodeInfo(void *userdata, const struct pw_node_info *info)
+    {
+        auto *probe = static_cast<SinkVolumeProbe *>(userdata);
+        if (!probe || !info || probe->gotInfo) {
+            return;
+        }
+        probe->gotInfo = true;
+        if (!info->props) {
+            return;
+        }
+        if (const char *smart = spa_dict_lookup(info->props, "filter.smart"); smart && std::strcmp(smart, "true") == 0) {
+            probe->isSmartFilter = true;
+        }
+        if (const char *target = spa_dict_lookup(info->props, "filter.smart.target")) {
+            probe->smartTargetName = parseFilterSmartTargetNodeName(target);
+        }
+        if (const char *drv = spa_dict_lookup(info->props, "node.driver-id"); drv && drv[0] != 0) {
+            char *endPtr = nullptr;
+            const unsigned long parsed = std::strtoul(drv, &endPtr, 10);
+            if (endPtr && *endPtr == 0 && parsed != SPA_ID_INVALID && parsed <= UINT32_MAX) {
+                probe->driverId = static_cast<uint32_t>(parsed);
+            }
+        }
+    }
 
     static void onSinkVolumeParam(void *userdata, int seq, uint32_t id, uint32_t index, uint32_t next, const struct spa_pod *param)
     {
@@ -545,28 +619,76 @@ public:
         if (targetName.isEmpty() || targetName.startsWith(QStringLiteral("krdp_audio_sink"))) {
             return;
         }
-        auto it = sinkNodeIdsByName.find(targetName);
-        if (it == sinkNodeIdsByName.end() || it->second == SPA_ID_INVALID) {
-            return;
-        }
-        auto *node = static_cast<struct pw_node *>(pw_registry_bind(pwRegistry, it->second, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0));
-        if (!node) {
-            return;
-        }
-        SinkVolumeProbe probe{};
-        probe.self = this;
-        probe.node = node;
         static const struct pw_node_events ev = []() {
             struct pw_node_events e{};
             e.version = PW_VERSION_NODE_EVENTS;
+            e.info = &Private::onSinkVolumeNodeInfo;
             e.param = &Private::onSinkVolumeParam;
             return e;
         }();
-        pw_node_add_listener(node, &probe.listener, &ev, &probe);
-        pw_node_enum_params(node, 0, SPA_PARAM_Props, 0, 1, nullptr);
-        syncCoreLocked(1);
-        spa_hook_remove(&probe.listener);
-        pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(node));
+
+        QString resolvedName = targetName;
+        std::vector<uint32_t> visitedIds;
+        bool filterMuted = false;
+        bool sawFilterMute = false;
+        SinkVolumeProbe probe{};
+
+        for (int hop = 0; hop < 4; ++hop) {
+            auto it = sinkNodeIdsByName.find(resolvedName);
+            if (it == sinkNodeIdsByName.end() || it->second == SPA_ID_INVALID) {
+                return;
+            }
+            const uint32_t nodeId = it->second;
+            if (std::find(visitedIds.begin(), visitedIds.end(), nodeId) != visitedIds.end()) {
+                break;
+            }
+            visitedIds.push_back(nodeId);
+
+            auto *node = static_cast<struct pw_node *>(pw_registry_bind(pwRegistry, nodeId, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0));
+            if (!node) {
+                return;
+            }
+            probe = SinkVolumeProbe{};
+            probe.self = this;
+            probe.node = node;
+            pw_node_add_listener(node, &probe.listener, &ev, &probe);
+            pw_node_enum_params(node, 0, SPA_PARAM_Props, 0, 1, nullptr);
+            syncCoreLocked(1);
+            spa_hook_remove(&probe.listener);
+            pw_proxy_destroy(reinterpret_cast<struct pw_proxy *>(node));
+
+            if (!probe.isSmartFilter) {
+                break;
+            }
+            if (probe.hasMute) {
+                sawFilterMute = true;
+                filterMuted = filterMuted || probe.mute;
+            }
+
+            QString nextName;
+            if (!probe.smartTargetName.isEmpty() && !probe.smartTargetName.startsWith(QStringLiteral("krdp_audio_sink"))
+                && sinkNodeIdsByName.find(probe.smartTargetName) != sinkNodeIdsByName.end()) {
+                nextName = probe.smartTargetName;
+            } else if (probe.driverId != SPA_ID_INVALID && probe.driverId != nodeId) {
+                for (const auto &[candName, candId] : sinkNodeIdsByName) {
+                    if (candId == probe.driverId && !candName.startsWith(QStringLiteral("krdp_audio_sink"))) {
+                        nextName = candName;
+                        break;
+                    }
+                }
+            }
+            if (nextName.isEmpty() || nextName == resolvedName) {
+                break;
+            }
+            qCInfo(KRDP) << "Resolved filter.smart sink" << resolvedName << "->" << nextName << "for volume inheritance";
+            resolvedName = nextName;
+        }
+
+        if (sawFilterMute && filterMuted) {
+            probe.hasMute = true;
+            probe.mute = true;
+        }
+        targetName = resolvedName;
 
         if (!probe.gotProps || (!probe.hasMute && !probe.hasVolume && probe.channelVolumes.empty())) {
             return;

@@ -447,11 +447,20 @@ for (var i = 0; i < wins.length; i++) {{
 def save_state() -> None:
     """Persist enabled physical outputs plus window and panel state."""
     # Do not overwrite saved desktop state if already in solo mode, restoring, or a virtual display is active
+    outs = parse_kscreen()
+    virtual_enabled = any((not is_physical(o["name"])) and o["enabled"] for o in outs)
+    if RESTORE_PENDING.exists() and not ACTIVE_FLAG.exists() and not virtual_enabled:
+        try:
+            age_s = time.time() - RESTORE_PENDING.stat().st_mtime
+            if age_s > 15.0:
+                RESTORE_PENDING.unlink()
+                print(f"CLEARED_STALE_RESTORE_PENDING age={age_s:.0f}s")
+        except OSError:
+            pass
     if ACTIVE_FLAG.exists() or RESTORE_PENDING.exists():
         print("ALREADY_SOLO_OR_RESTORING_KEEP_STATE")
         return
-    outs = parse_kscreen()
-    if any((not is_physical(o["name"])) and o["enabled"] for o in outs):
+    if virtual_enabled:
         if STATE_FILE.exists():
             print("VIRTUAL_ACTIVE_KEEP_STATE")
             return
@@ -461,12 +470,23 @@ def save_state() -> None:
         return
     wins = capture_windows()
     panels = capture_panels()
+    kept_panels = False
+    if not panels and STATE_FILE.exists():
+        try:
+            prev_data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            prev_panels = prev_data.get("panels") if isinstance(prev_data, dict) else None
+            if isinstance(prev_panels, list) and prev_panels:
+                panels = prev_panels
+                kept_panels = True
+        except (OSError, ValueError) as exc:
+            print(f"krdp-display-mode: could not read previous panels: {exc}", file=sys.stderr)
     data = {"ts": time.time(), "physical": phys, "windows": wins, "panels": panels}
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, STATE_FILE)
-    print(f"SAVED_OK phys={len(phys)} wins={len(wins)}")
+    suffix = "(kept)" if kept_panels else ""
+    print(f"SAVED_OK phys={len(phys)} wins={len(wins)} panels={len(panels)}{suffix}")
 
 def _norm_scale(scale: str) -> str:
     """Normalise a scale string to KScreen syntax (integer when possible)."""
@@ -519,7 +539,7 @@ def solo(vm_hint: str = "", scale: str = "") -> None:
     vname = virtuals[0]["name"]
     norm = _norm_scale(scale or "1")
     phys_enabled = [o["name"] for o in outs if is_physical(o["name"]) and o["enabled"]]
-    args = ["kscreen-doctor", f"output.{vname}.scale.{norm}"]
+    args = ["kscreen-doctor", f"output.{vname}.scale.{norm}", f"output.{vname}.position.0,0"]
     for name in phys_enabled:
         args.append(f"output.{name}.disable")
     if len(args) == 1:
@@ -776,6 +796,12 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
                 panels_need_restore = True
                 break
     if only_if_needed and not needs_restore and not panels_need_restore:
+        if RESTORE_PENDING.exists() and not any((not is_physical(o["name"])) and o["enabled"] for o in outs):
+            try:
+                if (time.time() - RESTORE_PENDING.stat().st_mtime) > 5.0:
+                    RESTORE_PENDING.unlink()
+            except OSError:
+                pass
         print("RESTORE_NOT_NEEDED")
         return
 

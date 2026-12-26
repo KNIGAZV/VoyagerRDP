@@ -124,6 +124,7 @@ protected:
 private:
     friend class RdpConnection;
     rdp_settings *rdpSettings() const;
+    void disconnectOtherSessions(RdpConnection *keep);
 
     class Private;
     const std::unique_ptr<Private> d;

@@ -26,6 +26,7 @@
 #include <QDBusReply>
 #include <QHostAddress>
 #include <QMetaObject>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QTcpSocket>
 #include <QThread>
@@ -488,6 +489,16 @@ void RdpConnection::close(RdpConnection::CloseReason reason)
         }
         d->forceClose.store(true);
         break;
+    case CloseReason::ReplacedByNewConnection:
+        if (hasRdpContext) {
+            freerdp_set_error_info(d->peer->context->rdp, ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
+        }
+        d->forceClose.store(true);
+        Q_EMIT replacedByNewConnection();
+        if (d->socketHandle >= 0) {
+            ::shutdown(int(d->socketHandle), SHUT_RDWR);
+        }
+        break;
     case CloseReason::None:
         break;
     }
@@ -864,40 +875,58 @@ bool RdpConnection::onPostConnect()
     const uint32_t selectedProto = freerdp_settings_get_uint32(settings, FreeRDP_SelectedProtocol);
     qCDebug(KRDP) << "PostConnect auth check: user=" << username << "domain=" << domain << "pwLen=" << password.size() << "proto=" << selectedProto;
 
+    bool authenticated = false;
     if (((selectedProto & 0x00000002u) != 0) && !qgetenv("KRDP_SAM_FILE").isEmpty()) {
         qCInfo(KRDP) << "NLA authentication succeeded for user" << username;
-        return true;
-    }
-
-    if ((selectedProto & 0x00000002u) == 0 && (selectedProto & 0x00000001u) != 0 && envFlagEnabled("KRDP_TLS_LOCKSCREEN_AUTH")) {
+        authenticated = true;
+    } else if ((selectedProto & 0x00000002u) == 0 && (selectedProto & 0x00000001u) != 0 && envFlagEnabled("KRDP_TLS_LOCKSCREEN_AUTH")) {
         if (ensureScreenLockedForTlsLogin(this)) {
             qCInfo(KRDP) << "TLS lockscreen auth: screen is locked, handing off login to KDE lock screen";
-            return true;
+            authenticated = true;
+        } else {
+            qCWarning(KRDP) << "TLS lockscreen auth: failed to confirm screen lock — rejecting connection";
+            return false;
         }
-        qCWarning(KRDP) << "TLS lockscreen auth: failed to confirm screen lock — rejecting connection";
-        return false;
-    }
-
-    if (d->server->usePAMAuthentication()) {
+    } else if (d->server->usePAMAuthentication()) {
         qCDebug(KRDP) << "Attempting authenticating user with PAM";
         if (username == KUser().loginName() && pamAuthenticate(username, password) >= 0) {
             qCDebug(KRDP) << "PAM authentication succeeded for user" << username;
-            return true;
+            authenticated = true;
         }
     }
 
-    const auto users = d->server->users();
-    for (const auto &user : users) {
-        if (user.password.isEmpty()) {
-            continue;
-        }
-        if (user.name == username && user.password == password) {
-            qCDebug(KRDP) << "User" << username << "authenticated successfully";
-            return true;
+    if (!authenticated) {
+        const auto users = d->server->users();
+        for (const auto &user : users) {
+            if (user.password.isEmpty()) {
+                continue;
+            }
+            if (user.name == username && user.password == password) {
+                qCDebug(KRDP) << "User" << username << "authenticated successfully";
+                authenticated = true;
+                break;
+            }
         }
     }
 
-    return false;
+    if (!authenticated) {
+        return false;
+    }
+
+    if (envFlagEnabled("KRDP_SINGLE_CLIENT_VIRTUAL") && d->server) {
+        QPointer<RdpConnection> keepPtr(this);
+        QMetaObject::invokeMethod(
+            d->server,
+            [server = d->server, keepPtr]() {
+                if (!keepPtr || keepPtr->d->forceClose.load()) {
+                    return;
+                }
+                server->disconnectOtherSessions(keepPtr.data());
+            },
+            Qt::QueuedConnection);
+    }
+
+    return true;
 }
 
 bool RdpConnection::onClose()

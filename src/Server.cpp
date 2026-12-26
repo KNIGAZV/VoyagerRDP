@@ -206,6 +206,20 @@ void Server::incomingConnection(qintptr handle)
     Q_EMIT newConnectionCreated(sessionPtr);
 }
 
+void Server::disconnectOtherSessions(RdpConnection *keep)
+{
+    int kicked = 0;
+    for (auto &session : d->sessions) {
+        if (session && session.get() != keep && session->state() != RdpConnection::State::Closed) {
+            session->close(RdpConnection::CloseReason::ReplacedByNewConnection);
+            ++kicked;
+        }
+    }
+    if (kicked > 0) {
+        qCInfo(KRDP) << "KRDP_SINGLE_CLIENT_VIRTUAL: disconnected" << kicked << "previous session(s) on new client login";
+    }
+}
+
 rdp_settings *Server::rdpSettings() const
 {
     return d->settings;

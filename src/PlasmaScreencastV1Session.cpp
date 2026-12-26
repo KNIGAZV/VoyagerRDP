@@ -48,7 +48,14 @@
 namespace {
 std::atomic<int> s_liveSessions{0};
 std::atomic<int> s_liveSoloSessions{0};
+std::atomic<int> s_virtualSeq{0};
 std::atomic<qint64> s_lastLocalUnlockMs{0};
+
+bool singleClientVirtualEnabled()
+{
+    const QByteArray raw = qgetenv("KRDP_SINGLE_CLIENT_VIRTUAL").trimmed().toLower();
+    return raw == "1" || raw == "true" || raw == "yes" || raw == "on";
+}
 
 QString resolveDisplayModeHelper()
 {
@@ -888,7 +895,7 @@ public:
     bool virtualExclusive = false;
     bool soloApplied = false;
     bool kickedByLocalUnlock = false;
-    int virtualSeq = 0;
+    bool kickedByNewSession = false;
     QString activeVirtualName;
     QList<ScreencastingStream *> multiVirtualStreams;
     QStringList multiVirtualNames;
@@ -1054,6 +1061,63 @@ static void releasePowerInhibit()
     }
 }
 
+static QList<QPointer<ScreencastingStream>> s_handoffStreams;
+static QPointer<QTimer> s_handoffRestoreTimer;
+
+static void handoffVirtualStream(ScreencastingStream *stream)
+{
+    if (!stream) {
+        return;
+    }
+    QObject::disconnect(stream, nullptr, nullptr, nullptr);
+    stream->setParent(nullptr);
+    s_handoffStreams.append(stream);
+}
+
+static void scheduleHandoffStreamCleanup(int delayMs = 400)
+{
+    if (s_handoffRestoreTimer) {
+        s_handoffRestoreTimer->stop();
+    }
+    if (s_handoffStreams.isEmpty()) {
+        return;
+    }
+    const auto toDelete = s_handoffStreams;
+    s_handoffStreams.clear();
+    for (const auto &s : toDelete) {
+        if (s) {
+            QTimer::singleShot(delayMs, s.data(), &QObject::deleteLater);
+        }
+    }
+}
+
+static void armHandoffRestoreFailsafe()
+{
+    if (!qGuiApp || QCoreApplication::closingDown()) {
+        return;
+    }
+    if (!s_handoffRestoreTimer) {
+        s_handoffRestoreTimer = new QTimer(qGuiApp);
+        s_handoffRestoreTimer->setSingleShot(true);
+        QObject::connect(s_handoffRestoreTimer, &QTimer::timeout, qGuiApp, []() {
+            if (QCoreApplication::closingDown()) {
+                return;
+            }
+            if (s_liveSoloSessions.load() == 0) {
+                const QString helper = resolveDisplayModeHelper();
+                if (!helper.isEmpty()) {
+                    qCWarning(KRDP) << "Session handoff timed out without replacement virtual monitor; restoring physical displays";
+                    QProcess proc;
+                    proc.start(helper, {QStringLiteral("restore")});
+                    proc.waitForFinished(20000);
+                }
+            }
+            scheduleHandoffStreamCleanup(0);
+        });
+    }
+    s_handoffRestoreTimer->start(4000);
+}
+
 PlasmaScreencastV1Session::PlasmaScreencastV1Session()
     : AbstractSession()
     , d(std::make_unique<Private>())
@@ -1100,11 +1164,14 @@ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
     }
     const int remainingSessions = std::max(0, s_liveSessions.fetch_sub(1) - 1);
     const bool recentLocalUnlock = (QDateTime::currentMSecsSinceEpoch() - s_lastLocalUnlockMs.load()) < 5000;
-    const bool lockOnDisconnect = (qgetenv("KRDP_LOCK_ON_DISCONNECT") == "1") && d->sessionDeliveredFrames && (remainingSessions == 0) && !d->kickedByLocalUnlock && !recentLocalUnlock;
+    const bool lockOnDisconnect = (qgetenv("KRDP_LOCK_ON_DISCONNECT") == "1") && d->sessionDeliveredFrames && (remainingSessions == 0) && !d->kickedByLocalUnlock && !d->kickedByNewSession && !recentLocalUnlock;
     if (d->soloApplied) {
         d->soloApplied = false;
         const int remainingSolo = std::max(0, s_liveSoloSessions.fetch_sub(1) - 1);
-        if (remainingSolo == 0) {
+        if (d->kickedByNewSession) {
+            qCInfo(KRDP) << "Skipping display restore on disconnect: replaced by a new client login";
+            armHandoffRestoreFailsafe();
+        } else if (remainingSolo == 0) {
             // Lock (if requested) and restore physical monitors (waiting until KWin brings them online)
             // BEFORE destroying the virtual output so Wayland/Electron apps never hit 0 outputs!
             QStringList args{QStringLiteral("restore")};
@@ -1116,18 +1183,30 @@ PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
     } else if (lockOnDisconnect) {
         d->runDisplayHelper({QStringLiteral("lock")}, 5000);
     }
-    if (remainingSessions == 0) {
+    if (remainingSessions == 0 && !d->kickedByNewSession) {
         releasePowerInhibit();
     }
     resetRawStream();
-    if (d->request) {
-        delete d->request;
-        d->request = nullptr;
+    if (d->kickedByNewSession && (d->request || !d->multiVirtualStreams.isEmpty())) {
+        if (d->request) {
+            handoffVirtualStream(d->request);
+            d->request = nullptr;
+        }
+        for (auto *vs : d->multiVirtualStreams) {
+            handoffVirtualStream(vs);
+        }
+        d->multiVirtualStreams.clear();
+        armHandoffRestoreFailsafe();
+    } else {
+        if (d->request) {
+            delete d->request;
+            d->request = nullptr;
+        }
+        for (auto *vs : d->multiVirtualStreams) {
+            delete vs;
+        }
+        d->multiVirtualStreams.clear();
     }
-    for (auto *vs : d->multiVirtualStreams) {
-        delete vs;
-    }
-    d->multiVirtualStreams.clear();
     qCDebug(KRDP) << "Closing Plasma Remote Session";
 }
 
@@ -1138,6 +1217,9 @@ void PlasmaScreencastV1Session::start()
     d->rdpConn = vs ? vs->connection() : nullptr;
     if (d->rdpConn) {
         LocalTakeoverMonitor::instance().registerSession(this, d->rdpConn, &d->kickedByLocalUnlock);
+        connect(d->rdpConn, &RdpConnection::replacedByNewConnection, this, [this]() {
+            d->kickedByNewSession = true;
+        });
         connect(d->rdpConn, &RdpConnection::touchEvent, this, [this](uint32_t contactId, int action, const QPointF &pos) {
             if (!streamingEnabled() || !d->remoteInterface || !d->remoteInterface->isActive()) return;
             if (action == 0) {
@@ -1172,7 +1254,7 @@ void PlasmaScreencastV1Session::start()
     }
 
     auto startVirtualStream = [this](const QSize &logicalSize, qreal dpr, bool isResize) {
-        const QString vmName = QStringLiteral("KRDP-%1").arg(++d->virtualSeq);
+        const QString vmName = QStringLiteral("KRDP-%1").arg(s_virtualSeq.fetch_add(1) + 1);
         qCInfo(KRDP) << (isResize ? "Resizing" : "Creating") << "virtual monitor" << vmName
                      << "logical=" << logicalSize << "dpr=" << dpr;
         ScreencastingStream *oldReq = d->request;
@@ -1271,6 +1353,7 @@ void PlasmaScreencastV1Session::start()
                 d->videoStream->reset();
             }
             setStarted(true);
+            scheduleHandoffStreamCleanup(400);
             if (oldReq && oldReq != newReq) {
                 // Delete old virtual monitor AFTER new one is live so KWin never hits 0 outputs
                 QTimer::singleShot(600, oldReq, &QObject::deleteLater);
@@ -1278,7 +1361,7 @@ void PlasmaScreencastV1Session::start()
         });
     };
 
-    if (!virtualMonitor() && activeStream() < 0 && d->rdpConn && qEnvironmentVariableIsSet("KRDP_SINGLE_CLIENT_VIRTUAL")) {
+    if (!virtualMonitor() && activeStream() < 0 && d->rdpConn && singleClientVirtualEnabled()) {
         auto *settings = d->rdpConn->rdpPeerContext() ? d->rdpConn->rdpPeerContext()->settings : nullptr;
         const uint32_t monCount = settings ? freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount) : 0;
         const bool multiVirtualEnabled = (qgetenv("KRDP_MULTI_VIRTUAL") != "0");
@@ -1324,7 +1407,7 @@ void PlasmaScreencastV1Session::start()
                     QJsonArray specArr;
                     int estX = 0;
                     for (int i = 0; i < specs.size(); ++i) {
-                        const QString vmName = QStringLiteral("KRDP-%1").arg(++d->virtualSeq);
+                        const QString vmName = QStringLiteral("KRDP-%1").arg(s_virtualSeq.fetch_add(1) + 1);
                         specs[i].name = vmName;
                         d->multiVirtualNames.append(vmName);
                         const int estW = std::max(1, int(std::lround(specs[i].w / specs[i].dpr)));
@@ -1349,6 +1432,11 @@ void PlasmaScreencastV1Session::start()
                         QRect workspace;
                         for (auto *screen : qGuiApp->screens()) {
                             if (!d->isKrdpScreen(screen)) {
+                                continue;
+                            }
+                            const bool matchesMine = std::any_of(d->multiVirtualNames.cbegin(), d->multiVirtualNames.cend(),
+                                                                 [screen](const QString &n) { return screen->name().contains(n, Qt::CaseInsensitive); });
+                            if (!d->multiVirtualNames.isEmpty() && !matchesMine) {
                                 continue;
                             }
                             const QRect geometry = screen->geometry();
@@ -1440,6 +1528,7 @@ void PlasmaScreencastV1Session::start()
                             Q_EMIT error();
                             return;
                         }
+                        scheduleHandoffStreamCleanup(150);
 
                         auto *waitTimer = new QTimer(this);
                         auto attempts = std::make_shared<int>(0);
@@ -1450,7 +1539,11 @@ void PlasmaScreencastV1Session::start()
                             int virtualCount = 0;
                             for (auto *screen : qGuiApp->screens()) {
                                 if (d->isKrdpScreen(screen)) {
-                                    ++virtualCount;
+                                    const bool matchesMine = std::any_of(d->multiVirtualNames.cbegin(), d->multiVirtualNames.cend(),
+                                                                         [screen](const QString &n) { return screen->name().contains(n, Qt::CaseInsensitive); });
+                                    if (d->multiVirtualNames.isEmpty() || matchesMine) {
+                                        ++virtualCount;
+                                    }
                                 } else {
                                     hasPhysical = true;
                                 }
