@@ -6,6 +6,7 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 
 Kirigami.InlineMessage {
+    signal restarted()
     type: Kirigami.MessageType.Warning
     position: Kirigami.InlineMessage.Position.Header
     Layout.fillWidth: true
@@ -16,6 +17,7 @@ Kirigami.InlineMessage {
             icon.name: "system-reboot-symbolic"
             text: i18n("Restart Server")
             onTriggered: source => {
+                restarted();
                 kcm.restartServer();
                 restartServerWarning.visible = false;
             }

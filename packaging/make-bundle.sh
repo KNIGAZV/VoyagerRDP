@@ -9,7 +9,7 @@ BUILD_BIN="${1:-$REPO_DIR/build/bin}"
 OUT_DIR="${2:-$REPO_DIR/release}"
 DISTRO_LABEL="${3:-Ubuntu/Kubuntu 26.04}"
 VERSION="${VERSION:-$(sed -n 's/^set(PROJECT_VERSION "\([^"]*\)").*/\1/p' "$REPO_DIR/CMakeLists.txt" | head -n1)}"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-6.6.4}"
 ARCH="$(uname -m)"
 PKG_NAME="voyagerrdp-${VERSION}-linux-${ARCH}"
 
@@ -28,6 +28,14 @@ tar -C "$REPO_DIR" \
   --exclude='./dist' \
   --exclude='./release' \
   --exclude='*.bak*' \
+  --exclude='*.db' \
+  --exclude='*.key' \
+  --exclude='*.crt' \
+  --exclude='*.pem' \
+  --exclude='*.rdp' \
+  --exclude='.env*' \
+  --exclude='*.tmp' \
+  --exclude='*.pyc' \
   --exclude='__pycache__' \
   -cf - . | tar -C "$STAGE/$PKG_NAME" -xf -
 

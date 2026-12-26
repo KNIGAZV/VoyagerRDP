@@ -1,6 +1,6 @@
 [Unit]
 Description=VoyagerRDP Server (KDE Plasma 6 Wayland)
-After=plasma-workspace.target
+After=plasma-core.target
 
 [Service]
 Type=simple

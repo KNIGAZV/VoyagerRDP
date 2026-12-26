@@ -77,7 +77,10 @@ public:
      * The current session state.
      */
     State state() const;
+    bool isAuthenticated() const;
+    bool isTlsLockscreenAuth() const;
     Q_SIGNAL void stateChanged(State newState);
+    Q_SIGNAL void authenticated();
     Q_SIGNAL void displayLayoutChanged(const QSize &size, uint32_t desktopScale, uint32_t deviceScale);
     Q_SIGNAL void touchEvent(uint32_t contactId, int action, const QPointF &position);
     Q_SIGNAL void replacedByNewConnection();

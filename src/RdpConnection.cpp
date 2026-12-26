@@ -9,12 +9,19 @@
 
 #include "RdpConnection.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
+#include <system_error>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -23,6 +30,8 @@
 
 #include <QDBusConnection>
 #include <QDBusInterface>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDBusReply>
 #include <QHostAddress>
 #include <QMetaObject>
@@ -30,6 +39,7 @@
 #include <QStandardPaths>
 #include <QTcpSocket>
 #include <QThread>
+#include <QTimer>
 
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/error.h>
@@ -69,6 +79,29 @@ typedef struct {
     struct pam_conv pamc;
     RDPConnectionAuthData appdata;
 } RdpConnectionPamHandle;
+
+static void secureWipe(void *ptr, size_t len)
+{
+    if (!ptr || len == 0) {
+        return;
+    }
+    volatile unsigned char *p = static_cast<volatile unsigned char *>(ptr);
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
+static bool constantTimeEqual(const QByteArray &a, const QByteArray &b)
+{
+    const qsizetype maxLen = std::max(a.size(), b.size());
+    volatile unsigned char diff = static_cast<unsigned char>((a.size() ^ b.size()) != 0 ? 1 : 0);
+    for (qsizetype i = 0; i < maxLen; ++i) {
+        const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
+        const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
+        diff = static_cast<unsigned char>(diff | (ca ^ cb));
+    }
+    return diff == 0;
+}
 
 static int pam_conv(int num_msg, const struct pam_message **msg, struct pam_response **resp, void *appdata_ptr)
 {
@@ -119,12 +152,12 @@ out_fail:
 
     for (int index = 0; index < num_msg; ++index) {
         if (response[index].resp) {
-            memset(response[index].resp, 0, strlen(response[index].resp));
+            secureWipe(response[index].resp, strlen(response[index].resp));
             free(response[index].resp);
         }
     }
 
-    memset(response, 0, sizeof(struct pam_response) * (size_t)num_msg);
+    secureWipe(response, sizeof(struct pam_response) * (size_t)num_msg);
     free(response);
     *resp = NULL;
     return pam_status;
@@ -136,54 +169,165 @@ static bool envFlagEnabled(const char *name)
     return raw == "1" || raw == "true" || raw == "yes" || raw == "on";
 }
 
-static bool ensureScreenLockedForTlsLogin(RdpConnection *conn)
+static bool ensureScreenLockedForTlsLogin(RdpConnection *conn, const std::atomic<bool> &forceClose, std::stop_token stopToken)
 {
-    bool locked = false;
+    struct LockCheckState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        bool locked = false;
+        bool aborted = false;
+    };
+
+    auto state = std::make_shared<LockCheckState>();
+    QPointer<RdpConnection> connPtr(conn);
+
     QMetaObject::invokeMethod(
         conn,
-        [&locked]() {
-            QDBusInterface ss(QStringLiteral("org.freedesktop.ScreenSaver"),
-                              QStringLiteral("/ScreenSaver"),
-                              QStringLiteral("org.freedesktop.ScreenSaver"),
-                              QDBusConnection::sessionBus());
-            if (!ss.isValid()) {
-                qCWarning(KRDP) << "TLS lockscreen auth: org.freedesktop.ScreenSaver interface unavailable";
+        [state, connPtr]() {
+            auto finish = [state](bool isLocked) {
+                std::lock_guard lock(state->mutex);
+                if (!state->done) {
+                    state->locked = isLocked;
+                    state->done = true;
+                    state->cv.notify_all();
+                }
+            };
+            if (!connPtr) {
+                finish(false);
                 return;
             }
-            QDBusReply<bool> active = ss.call(QStringLiteral("GetActive"));
-            if (active.isValid() && active.value()) {
-                locked = true;
-                return;
-            }
-            ss.call(QStringLiteral("Lock"));
-            for (int i = 0; i < 20; ++i) {
-                QThread::msleep(100);
-                active = ss.call(QStringLiteral("GetActive"));
-                if (active.isValid() && active.value()) {
-                    locked = true;
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->aborted || state->done) {
                     return;
                 }
             }
+
+            auto ss = std::make_shared<QDBusInterface>(QStringLiteral("org.freedesktop.ScreenSaver"),
+                                                       QStringLiteral("/ScreenSaver"),
+                                                       QStringLiteral("org.freedesktop.ScreenSaver"),
+                                                       QDBusConnection::sessionBus());
+            if (!ss->isValid()) {
+                qCWarning(KRDP) << "TLS lockscreen auth: org.freedesktop.ScreenSaver interface unavailable";
+                finish(false);
+                return;
+            }
+
+            QDBusReply<bool> active = ss->call(QStringLiteral("GetActive"));
+            if (active.isValid() && active.value()) {
+                finish(true);
+                return;
+            }
+            {
+                std::lock_guard lock(state->mutex);
+                if (state->aborted || state->done) {
+                    return;
+                }
+            }
+
+            ss->asyncCall(QStringLiteral("Lock"));
+
+            auto *timer = new QTimer(connPtr.data());
+            auto attempts = std::make_shared<int>(0);
+            auto inFlight = std::make_shared<bool>(false);
+            timer->setInterval(100);
+            QObject::connect(timer, &QTimer::timeout, connPtr.data(), [state, ss, timer, attempts, inFlight, finish]() {
+                {
+                    std::lock_guard lock(state->mutex);
+                    if (state->aborted || state->done) {
+                        timer->stop();
+                        timer->deleteLater();
+                        return;
+                    }
+                }
+                if (*inFlight) {
+                    return;
+                }
+                if (++(*attempts) > 20) {
+                    timer->stop();
+                    timer->deleteLater();
+                    finish(false);
+                    return;
+                }
+                *inFlight = true;
+                auto *watcher = new QDBusPendingCallWatcher(ss->asyncCall(QStringLiteral("GetActive")), timer);
+                QObject::connect(watcher, &QDBusPendingCallWatcher::finished, timer, [state, timer, inFlight, finish](QDBusPendingCallWatcher *w) {
+                    QDBusPendingReply<bool> reply = *w;
+                    w->deleteLater();
+                    *inFlight = false;
+                    {
+                        std::lock_guard lock(state->mutex);
+                        if (state->aborted || state->done) {
+                            timer->stop();
+                            timer->deleteLater();
+                            return;
+                        }
+                    }
+                    if (reply.isValid() && reply.value()) {
+                        timer->stop();
+                        timer->deleteLater();
+                        finish(true);
+                    }
+                });
+            });
+            timer->start();
         },
-        Qt::BlockingQueuedConnection);
-    return locked;
+        Qt::QueuedConnection);
+
+    std::stop_callback stopCb(stopToken, [state]() {
+        {
+            std::lock_guard lock(state->mutex);
+            state->aborted = true;
+            state->done = true;
+        }
+        state->cv.notify_all();
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    std::unique_lock lock(state->mutex);
+    while (!state->done) {
+        if (stopToken.stop_requested() || forceClose.load() || std::chrono::steady_clock::now() >= deadline) {
+            state->aborted = true;
+            state->done = true;
+            return false;
+        }
+        state->cv.wait_for(lock, std::chrono::milliseconds(50));
+    }
+    return state->locked;
 }
 
-static int pamAuthenticate(const QString &user, const QString &password)
+static int pamAuthenticate(const QString &user, const QString &password, const char *remoteHost)
 {
     int pam_status = 0;
-    RdpConnectionPamHandle info = {0};
+    RdpConnectionPamHandle info{};
 
-    info.appdata.user = user.toLatin1();
-    info.appdata.password = password.toLatin1();
+    struct PasswordWipeGuard {
+        QByteArray &pw;
+        ~PasswordWipeGuard()
+        {
+            secureWipe(pw.data(), size_t(pw.size()));
+            pw.clear();
+        }
+    } wipeGuard{info.appdata.password};
+
+    info.appdata.user = user.toUtf8();
+    info.appdata.password = password.toUtf8();
     info.pamc.conv = &pam_conv;
     info.pamc.appdata_ptr = &info.appdata;
 
-    pam_status = pam_start("login", 0, &info.pamc, &info.handle);
+    pam_status = pam_start("login", info.appdata.user.constData(), &info.pamc, &info.handle);
 
-    if (pam_status != PAM_SUCCESS) {
-        qWarning() << "pam_start failure:" << pam_strerror(info.handle, pam_status);
+    if (pam_status != PAM_SUCCESS || !info.handle) {
+        qWarning() << "pam_start failure:" << (info.handle ? pam_strerror(info.handle, pam_status) : "null handle") << "code=" << pam_status;
+        if (info.handle) {
+            pam_end(info.handle, pam_status);
+        }
         return -1;
+    }
+
+    if (remoteHost && remoteHost[0] != '\0') {
+        pam_set_item(info.handle, PAM_RHOST, remoteHost);
     }
 
     pam_status = pam_authenticate(info.handle, 0);
@@ -342,6 +486,9 @@ UINT rdpeiTouchEvent(RdpeiServerContext *context, const RDPINPUT_TOUCH_EVENT *ev
     if (!conn) return CHANNEL_RC_OK;
     for (UINT16 f = 0; f < ev->frameCount; ++f) {
         const auto &frame = ev->frames[f];
+        if (!frame.contacts || frame.contactCount == 0) {
+            continue;
+        }
         bool any = false;
         for (UINT16 c = 0; c < frame.contactCount; ++c) {
             const auto &cd = frame.contacts[c];
@@ -373,9 +520,22 @@ class KRDP_NO_EXPORT RdpConnection::Private
 public:
     Server *server = nullptr;
 
-    State state = State::Initial;
+    std::atomic<State> state{State::Initial};
+    std::atomic<bool> authenticated{false};
+    std::atomic<bool> tlsLockscreenAuth{false};
+    std::atomic<uint32_t> pendingErrorInfo{0};
 
     qintptr socketHandle = -1;
+    std::atomic<int> socketFd{-1};
+    bool ownsSocket = true;
+
+    void shutdownSocket() const
+    {
+        const int fd = socketFd.load();
+        if (fd >= 0) {
+            ::shutdown(fd, SHUT_RDWR);
+        }
+    }
 
     std::unique_ptr<InputHandler> inputHandler;
     std::unique_ptr<VideoStream> videoStream;
@@ -389,6 +549,7 @@ public:
     RdpeiServerContext *rdpeiContext = nullptr;
 
     std::atomic<bool> forceClose{false};
+    std::stop_token stopToken;
     std::jthread thread;
 };
 
@@ -398,13 +559,15 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
 {
     d->server = server;
     d->socketHandle = socketHandle;
+    d->socketFd.store(int(socketHandle));
 
     d->inputHandler = std::make_unique<InputHandler>(this);
     d->videoStream = std::make_unique<VideoStream>(this);
     connect(d->videoStream.get(), &VideoStream::closed, this, [this]() {
-        if (d->state == State::Running || d->state == State::Streaming) {
+        const State st = d->state.load();
+        if (st == State::Running || st == State::Streaming) {
             qCDebug(KRDP) << "Video stream closed, closing session";
-            d->peer->Close(d->peer);
+            close(CloseReason::None);
         }
     });
     d->cursor = std::make_unique<Cursor>(this);
@@ -417,17 +580,10 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
 
 RdpConnection::~RdpConnection()
 {
-    // Close the peer first to unblock WaitForMultipleObjects in the
-    // run thread. Without this, thread.join() can deadlock when the
-    // session is not in the Streaming state but the thread is still
-    // blocked waiting for socket events.
+    // Interrupt the run thread via forceClose + socket shutdown before joining.
+    // Do NOT call d->peer->Close() concurrently with krdp_session.
     d->forceClose.store(true);
-    if (d->socketHandle >= 0) {
-        ::shutdown(int(d->socketHandle), SHUT_RDWR);
-    }
-    if (d->peer && d->peer->context) {
-        d->peer->Close(d->peer);
-    }
+    d->shutdownSocket();
 
     if (d->thread.joinable()) {
         d->thread.request_stop();
@@ -447,65 +603,64 @@ RdpConnection::~RdpConnection()
         d->audioStream->close();
     }
     if (d->peer) {
+        // Clear socketFd before freerdp_peer_free closes the OS file descriptor.
+        d->socketFd.exchange(-1);
         freerdp_peer_free(d->peer);
         d->peer = nullptr;
     }
-    if (d->socketHandle >= 0) {
-        qCInfo(KRDP) << "Closing RdpConnection socket fd=" << d->socketHandle;
-        ::shutdown(int(d->socketHandle), SHUT_RDWR);
-        ::close(int(d->socketHandle));
-        d->socketHandle = -1;
+    const int remainingFd = d->socketFd.exchange(-1);
+    if (d->ownsSocket && remainingFd >= 0) {
+        qCInfo(KRDP) << "Closing RdpConnection socket fd=" << remainingFd;
+        ::shutdown(remainingFd, SHUT_RDWR);
+        ::close(remainingFd);
     }
+    d->socketHandle = -1;
 }
 
 RdpConnection::State RdpConnection::state() const
 {
-    return d->state;
+    return d->state.load();
+}
+
+bool RdpConnection::isAuthenticated() const
+{
+    return d->authenticated.load();
+}
+
+bool RdpConnection::isTlsLockscreenAuth() const
+{
+    return d->tlsLockscreenAuth.load();
 }
 
 void RdpConnection::setState(KRdp::RdpConnection::State newState)
 {
-    if (newState == d->state) {
+    const State prev = d->state.exchange(newState);
+    if (prev == newState) {
         return;
     }
 
-    d->state = newState;
     Q_EMIT stateChanged(newState);
 }
 
 void RdpConnection::close(RdpConnection::CloseReason reason)
 {
-    const bool hasRdpContext = d->peer && d->peer->context && d->peer->context->rdp;
-
     switch (reason) {
     case CloseReason::VideoInitFailed:
-        if (hasRdpContext) {
-            freerdp_set_error_info(d->peer->context->rdp, ERRINFO_GRAPHICS_SUBSYSTEM_FAILED);
-        }
+        d->pendingErrorInfo.store(ERRINFO_GRAPHICS_SUBSYSTEM_FAILED);
         break;
     case CloseReason::LocalTakeover:
-        if (hasRdpContext) {
-            freerdp_set_error_info(d->peer->context->rdp, ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
-        }
-        d->forceClose.store(true);
+        d->pendingErrorInfo.store(ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
         break;
     case CloseReason::ReplacedByNewConnection:
-        if (hasRdpContext) {
-            freerdp_set_error_info(d->peer->context->rdp, ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
-        }
-        d->forceClose.store(true);
+        d->pendingErrorInfo.store(ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION);
         Q_EMIT replacedByNewConnection();
-        if (d->socketHandle >= 0) {
-            ::shutdown(int(d->socketHandle), SHUT_RDWR);
-        }
         break;
     case CloseReason::None:
         break;
     }
 
-    if (d->peer) { // may be null if creating the peer failed
-        d->peer->Close(d->peer);
-    }
+    d->forceClose.store(true);
+    d->shutdownSocket();
 }
 
 InputHandler *RdpConnection::inputHandler() const
@@ -542,12 +697,14 @@ void RdpConnection::initialize()
 {
     setState(State::Starting);
 
-    d->peer = freerdp_peer_new(d->socketHandle);
+    d->peer = freerdp_peer_new(int(d->socketHandle));
     if (!d->peer) {
         qCWarning(KRDP) << "Failed to create peer";
         setState(State::Closed);
         return;
     }
+    // FreeRDP closes sockfd inside freerdp_peer_free() once freerdp_peer_new succeeds.
+    d->ownsSocket = false;
 
     // Create an instance of our custom PeerContext extended context as context
     // rather than the plain rdpContext.
@@ -577,7 +734,7 @@ void RdpConnection::initialize()
 
     auto key = freerdp_key_new_from_file(d->server->tlsCertificateKey().string().data());
     if (!key) {
-        qCWarning(KRDP) << "Could not read certificate file" << d->server->tlsCertificate().string();
+        qCWarning(KRDP) << "Could not read certificate key file" << d->server->tlsCertificateKey().string();
         setState(State::Closed);
         return;
     }
@@ -589,9 +746,15 @@ void RdpConnection::initialize()
     const QByteArray samFile = qgetenv("KRDP_SAM_FILE");
     if (envFlagEnabled("KRDP_TLS_ONLY")) {
         freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, false);
-    } else if (!samFile.isEmpty() && std::filesystem::exists(samFile.constData())) {
-        freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, true);
-        freerdp_settings_set_string(settings, FreeRDP_NtlmSamFile, samFile.constData());
+    } else if (!samFile.isEmpty()) {
+        std::error_code samEc;
+        if (std::filesystem::exists(samFile.constData(), samEc) && !samEc) {
+            freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, true);
+            freerdp_settings_set_string(settings, FreeRDP_NtlmSamFile, samFile.constData());
+        } else {
+            qCWarning(KRDP) << "KRDP_SAM_FILE is set to" << samFile << "but the file does not exist or is inaccessible; NLA disabled";
+            freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, false);
+        }
     } else {
         freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, false);
     }
@@ -663,6 +826,7 @@ void RdpConnection::initialize()
 
 void RdpConnection::run(std::stop_token stopToken)
 {
+    d->stopToken = stopToken;
     auto context = reinterpret_cast<PeerContext *>(d->peer->context);
     auto channelEvent = WTSVirtualChannelManagerGetEventHandle(context->virtualChannelManager);
 
@@ -688,15 +852,16 @@ void RdpConnection::run(std::stop_token stopToken)
             events[baseCount++] = rdpeiEvent;
         }
         HANDLE rdpsndEvent = d->audioStream->eventHandle();
-        if (rdpsndEvent && baseCount < 30) {
+        if (rdpsndEvent && rdpsndEvent != INVALID_HANDLE_VALUE && baseCount < 30) {
             events[baseCount++] = rdpsndEvent;
         }
         HANDLE audioDataEvent = d->audioStream->isActive() ? d->audioStream->dataEventHandle() : nullptr;
         if (audioDataEvent && audioDataEvent != INVALID_HANDLE_VALUE && baseCount < 30) {
             events[baseCount++] = audioDataEvent;
         }
-        auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + baseCount, 32 - baseCount);
-        if (handleCount <= 0) {
+        const DWORD maxPeerHandles = (baseCount < 32) ? (32 - baseCount) : 0;
+        auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + baseCount, maxPeerHandles);
+        if (handleCount == 0 || handleCount > maxPeerHandles) {
             qCDebug(KRDP) << "Unable to get transport event handles";
             break;
         }
@@ -764,7 +929,7 @@ void RdpConnection::run(std::stop_token stopToken)
                         }
                     }
                 }
-                if (d->state != State::Streaming) {
+                if (d->state.load() != State::Streaming) {
                     d->videoStream->setEnabled(true);
                     setState(State::Streaming);
                 }
@@ -801,7 +966,7 @@ void RdpConnection::run(std::stop_token stopToken)
             if (!rdpsndEvent) {
                 rdpsndEvent = d->audioStream->eventHandle();
             }
-            if (rdpsndEvent && WaitForSingleObject(rdpsndEvent, 0) == (DWORD)WAIT_OBJECT_0) {
+            if (rdpsndEvent && rdpsndEvent != INVALID_HANDLE_VALUE && WaitForSingleObject(rdpsndEvent, 0) == (DWORD)WAIT_OBJECT_0) {
                 d->audioStream->handleMessages();
             }
             if (d->audioStream->isActive()) {
@@ -815,6 +980,14 @@ void RdpConnection::run(std::stop_token stopToken)
     }
 
     qCDebug(KRDP) << "Closing session";
+    d->stopToken = {};
+    const uint32_t errInfo = d->pendingErrorInfo.load();
+    if (errInfo != 0 && d->peer && d->peer->context && d->peer->context->rdp) {
+        freerdp_set_error_info(d->peer->context->rdp, errInfo);
+    }
+    if (d->peer && d->peer->Close) {
+        d->peer->Close(d->peer);
+    }
     onClose();
 }
 
@@ -876,32 +1049,56 @@ bool RdpConnection::onPostConnect()
     qCDebug(KRDP) << "PostConnect auth check: user=" << username << "domain=" << domain << "pwLen=" << password.size() << "proto=" << selectedProto;
 
     bool authenticated = false;
-    if (((selectedProto & 0x00000002u) != 0) && !qgetenv("KRDP_SAM_FILE").isEmpty()) {
+    bool usedTlsLockscreenAuth = false;
+    const QByteArray samFile = qgetenv("KRDP_SAM_FILE");
+    std::error_code samEc;
+    const bool samFileExists = !samFile.isEmpty() && std::filesystem::exists(samFile.constData(), samEc) && !samEc;
+    const bool nlaAllowed = freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity)
+        && !envFlagEnabled("KRDP_TLS_ONLY")
+        && samFileExists;
+    if (((selectedProto & 0x00000002u) != 0) && nlaAllowed) {
         qCInfo(KRDP) << "NLA authentication succeeded for user" << username;
         authenticated = true;
     } else if ((selectedProto & 0x00000002u) == 0 && (selectedProto & 0x00000001u) != 0 && envFlagEnabled("KRDP_TLS_LOCKSCREEN_AUTH")) {
-        if (ensureScreenLockedForTlsLogin(this)) {
+        if (d->server && d->server->hasActiveSession(this)) {
+            qCWarning(KRDP) << "TLS lockscreen auth: active authenticated session exists — rejecting connection without locking or kicking";
+            return false;
+        }
+        if (ensureScreenLockedForTlsLogin(this, d->forceClose, d->stopToken)) {
             qCInfo(KRDP) << "TLS lockscreen auth: screen is locked, handing off login to KDE lock screen";
             authenticated = true;
+            usedTlsLockscreenAuth = true;
         } else {
             qCWarning(KRDP) << "TLS lockscreen auth: failed to confirm screen lock — rejecting connection";
             return false;
         }
-    } else if (d->server->usePAMAuthentication()) {
+    } else if (d->server && d->server->usePAMAuthentication()) {
         qCDebug(KRDP) << "Attempting authenticating user with PAM";
-        if (username == KUser().loginName() && pamAuthenticate(username, password) >= 0) {
+        if (username == KUser().loginName() && pamAuthenticate(username, password, d->peer->hostname) >= 0) {
             qCDebug(KRDP) << "PAM authentication succeeded for user" << username;
             authenticated = true;
         }
     }
 
-    if (!authenticated) {
+    if (!authenticated && d->server) {
+        QByteArray passwordUtf8 = password.toUtf8();
+        struct ByteArrayWipeGuard {
+            QByteArray &buf;
+            ~ByteArrayWipeGuard()
+            {
+                secureWipe(buf.data(), size_t(buf.size()));
+                buf.clear();
+            }
+        } pwGuard{passwordUtf8};
+
         const auto users = d->server->users();
         for (const auto &user : users) {
             if (user.password.isEmpty()) {
                 continue;
             }
-            if (user.name == username && user.password == password) {
+            QByteArray expectedUtf8 = user.password.toUtf8();
+            ByteArrayWipeGuard expectedGuard{expectedUtf8};
+            if (user.name == username && constantTimeEqual(expectedUtf8, passwordUtf8)) {
                 qCDebug(KRDP) << "User" << username << "authenticated successfully";
                 authenticated = true;
                 break;
@@ -913,7 +1110,19 @@ bool RdpConnection::onPostConnect()
         return false;
     }
 
-    if (envFlagEnabled("KRDP_SINGLE_CLIENT_VIRTUAL") && d->server) {
+    d->tlsLockscreenAuth.store(usedTlsLockscreenAuth);
+    d->authenticated.store(true);
+    QPointer<RdpConnection> selfPtr(this);
+    QMetaObject::invokeMethod(
+        this,
+        [selfPtr]() {
+            if (selfPtr) {
+                Q_EMIT selfPtr->authenticated();
+            }
+        },
+        Qt::QueuedConnection);
+
+    if (authenticated && !usedTlsLockscreenAuth && envFlagEnabled("KRDP_SINGLE_CLIENT_VIRTUAL") && d->server) {
         QPointer<RdpConnection> keepPtr(this);
         QMetaObject::invokeMethod(
             d->server,
@@ -943,15 +1152,16 @@ bool RdpConnection::onClose()
     d->audioStream->close();
     d->clipboard->close();
     d->videoStream->close();
-    if (d->socketHandle >= 0) {
-        ::shutdown(int(d->socketHandle), SHUT_RDWR);
-    }
+    d->shutdownSocket();
     setState(State::Closed);
     return true;
 }
 
 bool RdpConnection::onSuppressOutput(uint8_t allow)
 {
+    if (!d->authenticated.load() || !d->peer || !d->peer->connected) {
+        return true;
+    }
     qCInfo(KRDP) << "SuppressOutput allow=" << allow;
     const bool enable = (allow != 0);
     if (enable) {
@@ -963,6 +1173,9 @@ bool RdpConnection::onSuppressOutput(uint8_t allow)
 
 bool RdpConnection::onRefreshRect(uint8_t count, const RECTANGLE_16 * /*areas*/)
 {
+    if (!d->authenticated.load() || !d->peer || !d->peer->connected) {
+        return true;
+    }
     qCInfo(KRDP) << "RefreshRect count=" << count;
     d->videoStream->requestRefresh();
     return true;

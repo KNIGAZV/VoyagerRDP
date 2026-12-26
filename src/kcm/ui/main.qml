@@ -104,6 +104,7 @@ KCM.ScrollViewKCM {
 
         RestartServerWarning {
             id: restartServerWarning
+            onRestarted: root.kcmJustOpened = false
         }
 
         CodecError {}
@@ -126,7 +127,8 @@ KCM.ScrollViewKCM {
             showCloseButton: true
             position: Kirigami.InlineMessage.Position.Header
             Layout.fillWidth: true
-            text: xi18nc("@info:status", "Error message from the RDP server:<nl/>%1", kcm.errorMessage)
+            text: xi18nc("@info:status", "Error message from the RDP server:<nl/>%1",
+                         kcm.errorMessage.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"))
         }
         // Closing the error message breaks the visibility binding, so handle it separately here
         Binding {
@@ -232,13 +234,15 @@ KCM.ScrollViewKCM {
 
         QQC2.TextField {
             id: portField
-            inputMask: "99999999"
             Layout.maximumWidth: Kirigami.Units.gridUnit * 5
             inputMethodHints: Qt.ImhDigitsOnly
+            validator: IntValidator { bottom: 1; top: 65535 }
             Kirigami.FormData.label: i18nc("@label:textbox", "Listening Port:")
             text: settings.listenPort
             onTextEdited: {
-                settings.listenPort = text;
+                if (acceptableInput) {
+                    settings.listenPort = Number(text);
+                }
             }
             KCM.SettingStateBinding {
                 configObject: settings

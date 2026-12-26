@@ -2,12 +2,18 @@
 //
 // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
+#include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <memory>
+
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QRegularExpression>
+#include <QSocketNotifier>
 
 #include <KAboutData>
 #include <KCrash>
@@ -21,6 +27,18 @@
 #include "krdpserversettings.h"
 
 using namespace Qt::StringLiterals;
+
+namespace
+{
+int s_sigFd[2] = {-1, -1};
+
+void posixSignalHandler(int /*sig*/)
+{
+    const char byte = 1;
+    const ssize_t ignored = ::write(s_sigFd[0], &byte, sizeof(byte));
+    (void)ignored;
+}
+}
 
 int main(int argc, char **argv)
 {
@@ -57,13 +75,25 @@ int main(int argc, char **argv)
     parser.process(application);
     about.processCommandLine(&parser);
 
-    signal(SIGINT, [](int) {
-        QCoreApplication::exit(0);
-    });
-
-    signal(SIGTERM, [](int) {
-        QCoreApplication::exit(0);
-    });
+    std::unique_ptr<QSocketNotifier> sigNotifier;
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, s_sigFd) == 0) {
+        sigNotifier = std::make_unique<QSocketNotifier>(s_sigFd[1], QSocketNotifier::Read);
+        QObject::connect(sigNotifier.get(), &QSocketNotifier::activated, &application, [notifier = sigNotifier.get()]() {
+            notifier->setEnabled(false);
+            char buf[64];
+            while (::read(s_sigFd[1], buf, sizeof(buf)) > 0) {
+            }
+            QCoreApplication::exit(0);
+        });
+        struct sigaction sa{};
+        sa.sa_handler = posixSignalHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        ::sigaction(SIGINT, &sa, nullptr);
+        ::sigaction(SIGTERM, &sa, nullptr);
+    } else {
+        qWarning() << "Failed to create signal socketpair";
+    }
 
     auto config = ServerConfig::self();
 
@@ -128,15 +158,33 @@ int main(int argc, char **argv)
     SessionController controller(&server, parser.isSet(u"plasma"_s) ? SessionController::SessionType::Plasma : SessionController::SessionType::Portal);
     if (parser.isSet(u"virtual-monitor"_s)) {
         const QString vmData = parser.value(u"virtual-monitor"_s);
-        const QRegularExpression rx(uR"((\d+)x(\d+)@([\d.]+))"_s);
+        const QRegularExpression rx(uR"(^(\d+)x(\d+)@([\d.]+)$)"_s);
         const auto match = rx.match(vmData);
         if (!match.hasMatch()) {
             qWarning() << "failed to parse" << vmData << ".  Should be WIDTHxHEIGHT@SCALE";
             return 1;
         }
-        controller.setVirtualMonitor({vmData, {match.capturedView(1).toInt(), match.capturedView(2).toInt()}, match.capturedView(3).toDouble()});
+        bool wOk = false;
+        bool hOk = false;
+        bool sOk = false;
+        const int width = match.capturedView(1).toInt(&wOk);
+        const int height = match.capturedView(2).toInt(&hOk);
+        const double scale = match.capturedView(3).toDouble(&sOk);
+        if (!wOk || !hOk || !sOk || width < 360 || width > 8192 || height < 360 || height > 8192 || !std::isfinite(scale) || scale < 0.5 || scale > 5.0) {
+            qWarning() << "Invalid --virtual-monitor values:" << vmData << "(expected 360..8192 x 360..8192 @ 0.5..5.0)";
+            return 1;
+        }
+        controller.setVirtualMonitor({vmData, {width, height}, scale});
+    } else if (parser.isSet(u"monitor"_s)) {
+        bool ok = false;
+        const int monitorIndex = parser.value(u"monitor"_s).toInt(&ok);
+        if (!ok || monitorIndex < -1) {
+            qWarning() << "Invalid --monitor index:" << parser.value(u"monitor"_s);
+            return 1;
+        }
+        controller.setMonitorIndex(monitorIndex);
     } else {
-        controller.setMonitorIndex(parser.isSet(u"monitor"_s) ? std::optional(parser.value(u"monitor"_s).toInt()) : std::nullopt);
+        controller.setMonitorIndex(std::nullopt);
     }
     controller.setQuality(parserValueWithDefault(u"quality", config->quality()));
 
@@ -144,5 +192,15 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    return application.exec();
+    const int rc = application.exec();
+    sigNotifier.reset();
+    if (s_sigFd[0] >= 0) {
+        ::close(s_sigFd[0]);
+        s_sigFd[0] = -1;
+    }
+    if (s_sigFd[1] >= 0) {
+        ::close(s_sigFd[1]);
+        s_sigFd[1] = -1;
+    }
+    return rc;
 }

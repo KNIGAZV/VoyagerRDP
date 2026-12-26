@@ -130,6 +130,10 @@ if [[ -n "$OPT_PORT" ]]; then
     exit 2
   fi
 fi
+if ! python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$OPT_ADDRESS" >/dev/null 2>&1; then
+  echo "$(t "Invalid --address value (expected IPv4/IPv6 literal):" "Некорректный --address (ожидается IPv4/IPv6 адрес):") $OPT_ADDRESS" >&2
+  exit 2
+fi
 case "$OPT_VIDEO" in
   auto|nvenc|software) ;;
   *)
@@ -171,11 +175,11 @@ gui_dialog() {
     esac
   else
     case "$mode" in
-      error)    zenity --error --title="VoyagerRDP" --text="$text" ;;
-      yesno)    zenity --question --title="VoyagerRDP" --text="$text" ;;
+      error)    zenity --error --no-markup --title="VoyagerRDP" --text="$text" ;;
+      yesno)    zenity --question --no-markup --title="VoyagerRDP" --text="$text" ;;
       password) zenity --password --title="$title" ;;
-      sorry)    zenity --warning --title="VoyagerRDP" --text="$text" ;;
-      info)     zenity --info --title="VoyagerRDP" --text="$text" ;;
+      sorry)    zenity --warning --no-markup --title="VoyagerRDP" --text="$text" ;;
+      info)     zenity --info --no-markup --title="VoyagerRDP" --text="$text" ;;
     esac
   fi
 }
@@ -414,27 +418,38 @@ if [[ -n "$USE_PREBUILT" && -f "$USE_PREBUILT/BUNDLE_INFO.txt" ]]; then
   if [[ -n "$BUNDLE_ARCH" && "$BUNDLE_ARCH" != "$CUR_ARCH" ]]; then
     fail "$(t "Prebuilt bundle architecture ($BUNDLE_ARCH) does not match this system ($CUR_ARCH)." "Архитектура готового бандла ($BUNDLE_ARCH) не совпадает с этой системой ($CUR_ARCH).")"
   fi
-  BUNDLE_AVCODEC="$(bundle_info AVCODEC_SONAME)"
   BUNDLE_DISTRO="$(bundle_info DISTRO)"
-  if [[ -n "$BUNDLE_AVCODEC" && -f /etc/os-release && "$DISTRO_FAMILY" == "debian" ]]; then
-    BUNDLE_AV_NUM="${BUNDLE_AVCODEC##*.}"
-    AV_FOUND=0
-    if apt-cache show "libavcodec${BUNDLE_AV_NUM}" >/dev/null 2>&1 || [[ -n "$(find /usr/lib -maxdepth 3 -name "$BUNDLE_AVCODEC" 2>/dev/null | head -n1 || true)" ]]; then
-      AV_FOUND=1
-    elif [[ $MODE_CHECK -eq 0 ]]; then
-      # On a fresh install / empty apt cache, refresh package lists before declaring ABI mismatch
-      run_root apt-get update -qq >/dev/null 2>&1 || true
-      if apt-cache show "libavcodec${BUNDLE_AV_NUM}" >/dev/null 2>&1; then
-        AV_FOUND=1
+  if [[ -f /etc/os-release && "$DISTRO_FAMILY" == "debian" ]]; then
+    MISSING_ABI=()
+    REFRESHED_APT=0
+    for abi_pair in "AVCODEC_SONAME:libavcodec" "SWSCALE_SONAME:libswscale" "AVUTIL_SONAME:libavutil"; do
+      abi_key="${abi_pair%%:*}"
+      abi_pkg_prefix="${abi_pair#*:}"
+      abi_soname="$(bundle_info "$abi_key")"
+      [[ -n "$abi_soname" ]] || continue
+      abi_num="${abi_soname##*.}"
+      abi_pkg="${abi_pkg_prefix}${abi_num}"
+      if apt-cache show "$abi_pkg" >/dev/null 2>&1 || [[ -n "$(find /usr/lib -maxdepth 3 -name "$abi_soname" 2>/dev/null | head -n1 || true)" ]]; then
+        continue
       fi
-    fi
-    if [[ $AV_FOUND -eq 0 ]]; then
-      warn "$(t "This prebuilt bundle targets ${BUNDLE_DISTRO:-a newer distro} (${BUNDLE_AVCODEC}), which is not available in your apt repositories. Building from source or using a matching distro (e.g. Kubuntu 26.04) is required." "Этот готовый архив собран под ${BUNDLE_DISTRO:-более свежий дистрибутив} (${BUNDLE_AVCODEC}), которого нет в ваших apt-репозиториях. Нужна Kubuntu 26.04 (или сборка из исходников).")"
+      if [[ $MODE_CHECK -eq 0 && $REFRESHED_APT -eq 0 ]]; then
+        # On a fresh install / empty apt cache, refresh package lists before declaring ABI mismatch
+        run_root apt-get update -qq >/dev/null 2>&1 || true
+        REFRESHED_APT=1
+        if apt-cache show "$abi_pkg" >/dev/null 2>&1; then
+          continue
+        fi
+      fi
+      MISSING_ABI+=("$abi_soname")
+    done
+    if [[ ${#MISSING_ABI[@]} -gt 0 ]]; then
+      MISSING_STR="${MISSING_ABI[*]}"
+      warn "$(t "This prebuilt bundle targets ${BUNDLE_DISTRO:-a newer distro} (${MISSING_STR}), which is not available in your apt repositories. Building from source or using a matching distro (e.g. Kubuntu 26.04) is required." "Этот готовый архив собран под ${BUNDLE_DISTRO:-более свежий дистрибутив} (${MISSING_STR}), которого нет в ваших apt-репозиториях. Нужна Kubuntu 26.04 (или сборка из исходников).")"
       if [[ $MODE_CHECK -eq 0 ]]; then
-        fail "$(t "Incompatible system ABI for prebuilt bundle (${BUNDLE_AVCODEC} missing)." "Несовместимые системные библиотеки для готового архива (нет ${BUNDLE_AVCODEC}).")"
+        fail "$(t "Incompatible system ABI for prebuilt bundle (${MISSING_STR} missing)." "Несовместимые системные библиотеки для готового архива (нет ${MISSING_STR}).")"
       fi
-    else
-      ok "$(t "Prebuilt bundle ABI matches system" "Версия системных библиотек подходит для бандла"): ${BUNDLE_AVCODEC}"
+    elif [[ -n "$(bundle_info AVCODEC_SONAME)" || -n "$(bundle_info SWSCALE_SONAME)" || -n "$(bundle_info AVUTIL_SONAME)" ]]; then
+      ok "$(t "Prebuilt bundle ABI matches system" "Версия системных библиотек подходит для бандла"): $(bundle_info AVCODEC_SONAME) $(bundle_info SWSCALE_SONAME) $(bundle_info AVUTIL_SONAME)"
     fi
   fi
 fi
@@ -521,15 +536,22 @@ FIREWALL_HINT=""
 FIREWALL_NEEDS_RULE=""
 if command -v ufw >/dev/null 2>&1; then
   UFW_OUT="$(ufw status 2>/dev/null || true)"
-  if grep -qi '^Status: active' <<<"$UFW_OUT" && ! grep -qE "(^|[[:space:]])${CHOSEN_PORT}(/tcp)?[[:space:]].*ALLOW" <<<"$UFW_OUT"; then
+  if grep -qi '^Status: active' <<<"$UFW_OUT"; then
+    if ! grep -qE "(^|[[:space:]])${CHOSEN_PORT}(/tcp)?[[:space:]].*ALLOW" <<<"$UFW_OUT"; then
+      FIREWALL_NEEDS_RULE="ufw"
+      FIREWALL_HINT="$(t "UFW appears active — allow LAN/VPN only, e.g.: sudo ufw allow from 192.168.0.0/16 to any port ${CHOSEN_PORT} proto tcp" "UFW активен — разрешите порт только для LAN/VPN, например: sudo ufw allow from 192.168.0.0/16 to any port ${CHOSEN_PORT} proto tcp")"
+      warn "$FIREWALL_HINT"
+    fi
+  elif [[ -z "$UFW_OUT" && -f /etc/ufw/ufw.conf ]] && grep -qi '^ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null; then
     FIREWALL_NEEDS_RULE="ufw"
-    FIREWALL_HINT="$(t "UFW appears active — allow LAN/VPN only, e.g.: sudo ufw allow from 192.168.0.0/16 to any port ${CHOSEN_PORT} proto tcp" "UFW активен — разрешите порт только для LAN/VPN, например: sudo ufw allow from 192.168.0.0/16 to any port ${CHOSEN_PORT} proto tcp")"
+    FIREWALL_HINT="$(t "UFW appears enabled (/etc/ufw/ufw.conf) — allow LAN/VPN only, e.g.: sudo ufw allow from 192.168.0.0/16 to any port ${CHOSEN_PORT} proto tcp" "UFW включён (/etc/ufw/ufw.conf) — разрешите порт только для LAN/VPN, например: sudo ufw allow from 192.168.0.0/16 to any port ${CHOSEN_PORT} proto tcp")"
     warn "$FIREWALL_HINT"
   fi
 elif command -v firewall-cmd >/dev/null 2>&1; then
   if firewall-cmd --state >/dev/null 2>&1; then
     FW_PORTS="$(firewall-cmd --list-ports 2>/dev/null || true)"
-    if ! grep -qw "${CHOSEN_PORT}/tcp" <<<"$FW_PORTS"; then
+    FW_RICH="$(firewall-cmd --list-rich-rules 2>/dev/null || true)"
+    if ! grep -qw "${CHOSEN_PORT}/tcp" <<<"$FW_PORTS" && ! grep -qE "port=\"${CHOSEN_PORT}\"[[:space:]]+protocol=\"tcp\"[[:space:]]+accept" <<<"$FW_RICH"; then
       FIREWALL_NEEDS_RULE="firewalld"
       FIREWALL_HINT="$(t "firewalld appears active — allow port on your trusted zone if needed (port ${CHOSEN_PORT}/tcp)." "firewalld активен — при необходимости разрешите порт ${CHOSEN_PORT}/tcp в доверенной зоне.")"
       warn "$FIREWALL_HINT"
@@ -619,7 +641,8 @@ install_deps_debian() {
       export DEBIAN_FRONTEND=noninteractive
       for src_file in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/debian.sources; do
         if [ -f "$src_file" ] && ! grep -q "deb-src" "$src_file"; then
-          cp -p "$src_file" "${src_file}.bak_$(date +%Y%m%d)"
+          mkdir -p /var/backups
+          cp -p "$src_file" "/var/backups/$(basename "$src_file").bak_$(date +%Y%m%d)"
           sed -i "s/^Types: deb$/Types: deb deb-src/" "$src_file"
         fi
       done
@@ -640,8 +663,12 @@ install_deps_fedora() {
     install_runtime_packages fedora "${rt_pkgs[@]}"
   else
     say "$(t "Installing build and runtime dependencies (dnf)..." "Устанавливаю зависимости сборки и запуска (dnf)...")"
-    run_root dnf builddep -y krdp || warn "$(t "dnf builddep krdp failed — check RPM/source repositories." "dnf builddep krdp не сработал — проверьте репозитории RPM/source.")"
-    run_root dnf install -y ninja-build gcc-c++ cmake pkgconf-pkg-config ffmpeg-free-devel pipewire-devel qtkeychain-qt6-devel python3 openssl libkscreen qt6-qttools || \
+    local fedora_pkgs=(ninja-build gcc-c++ cmake pkgconf-pkg-config ffmpeg-free-devel pipewire-devel qtkeychain-qt6-devel python3 openssl libkscreen qt6-qttools)
+    if ! run_root dnf builddep -y krdp; then
+      warn "$(t "dnf builddep krdp failed — installing explicit -devel dependency list." "dnf builddep krdp не сработал — ставлю полный список -devel пакетов.")"
+      fedora_pkgs+=(extra-cmake-modules qt6-qtbase-private-devel freerdp-devel kpipewire-devel plasma-wayland-protocols-devel pam-devel libxkbcommon-devel)
+    fi
+    run_root dnf install -y "${fedora_pkgs[@]}" || \
       fail "$(t "Failed to install build dependencies via dnf." "Не удалось установить зависимости сборки через dnf.")"
   fi
 }
@@ -652,7 +679,7 @@ install_deps_arch() {
     install_runtime_packages arch "${rt_pkgs[@]}"
   else
     say "$(t "Installing build and runtime dependencies (pacman)..." "Устанавливаю зависимости сборки и запуска (pacman)...")"
-    run_root pacman -S --needed --noconfirm cmake ninja gcc pkgconf ffmpeg freerdp qt6-base qt6-wayland qt6-declarative qt6-tools qtkeychain-qt6 extra-cmake-modules kconfig kdbusaddons kcmutils ki18n kcoreaddons kstatusnotifieritem kcrash kguiaddons libkscreen python openssl pipewire
+    run_root pacman -S --needed --noconfirm cmake ninja gcc pkgconf ffmpeg freerdp kpipewire plasma-wayland-protocols qt6-base qt6-wayland qt6-declarative qt6-tools qtkeychain-qt6 extra-cmake-modules kconfig kdbusaddons kcmutils ki18n kcoreaddons kstatusnotifieritem kcrash kguiaddons libkscreen python openssl pipewire
   fi
 }
 
@@ -678,8 +705,18 @@ if [[ -z "$USE_PREBUILT" ]]; then
   ok "$(t "Build complete" "Сборка завершена")"
 fi
 
+if command -v ldd >/dev/null 2>&1; then
+  MISSING_LIBS="$(LD_LIBRARY_PATH="$USE_PREBUILT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$USE_PREBUILT/krdpserver" "$USE_PREBUILT"/libKRdp.so.[0-9]*.[0-9]*.[0-9]* 2>/dev/null | grep '=> not found' | sort -u || true)"
+  if [[ -n "$MISSING_LIBS" ]]; then
+    printf '%s\n' "$MISSING_LIBS" >&2
+    fail "$(t "Missing shared libraries listed above — install matching packages or build from source." "Не хватает системных библиотек (список выше) — установите нужные пакеты или соберите из исходников.")"
+  fi
+  ok "$(t "All shared libraries resolved (ldd OK)" "Все системные библиотеки на месте (ldd OK)")"
+fi
+
 say "$(t "Installing files to $PREFIX_BIN and $PREFIX_LIB..." "Устанавливаю файлы в $PREFIX_BIN и $PREFIX_LIB...")"
-mkdir -p "$PREFIX_BIN" "$PREFIX_LIB" "$DATA_DIR" "$UNIT_DIR"
+mkdir -p "$PREFIX_BIN" "$PREFIX_LIB" "$UNIT_DIR"
+mkdir -p -m 700 "$DATA_DIR"
 
 if systemctl --user is-active --quiet krdp-enhanced.service 2>/dev/null; then
   systemctl --user stop krdp-enhanced.service || true
@@ -722,23 +759,18 @@ fi
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
   kbuildsycoca6 >/dev/null 2>&1 || true
 fi
-
-if command -v ldd >/dev/null 2>&1; then
-  MISSING_LIBS="$(LD_LIBRARY_PATH="$PREFIX_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$PREFIX_BIN/krdpserver-enhanced.bin" "$PREFIX_LIB"/libKRdp.so.[0-9]*.[0-9]*.[0-9]* 2>/dev/null | grep '=> not found' | sort -u || true)"
-  if [[ -n "$MISSING_LIBS" ]]; then
-    printf '%s\n' "$MISSING_LIBS" >&2
-    fail "$(t "Missing shared libraries listed above — install matching packages or build from source." "Не хватает системных библиотек (список выше) — установите нужные пакеты или соберите из исходников.")"
-  fi
-  ok "$(t "All shared libraries resolved (ldd OK)" "Все системные библиотеки на месте (ldd OK)")"
-fi
 ok "$(t "Binaries and helpers installed" "Бинарники и помощники установлены")"
 
 if [[ -f "$CERT_FILE" && -f "$KEY_FILE" ]]; then
   ok "$(t "TLS certificate already exists" "Сертификат уже существует"): $CERT_FILE"
 else
   say "$(t "Generating TLS certificate..." "Создаю сертификат шифрования...")"
-  openssl req -x509 -newkey rsa:4096 -nodes -days 3650 -subj "/CN=$(hostname -s 2>/dev/null || echo krdp)" \
-    -keyout "$KEY_FILE" -out "$CERT_FILE" >/dev/null 2>&1
+  SSL_ERR=""
+  if ! SSL_ERR="$(umask 077; openssl req -x509 -newkey rsa:4096 -nodes -days 3650 -subj "/CN=$(hostname -s 2>/dev/null || echo krdp)" \
+    -keyout "$KEY_FILE" -out "$CERT_FILE" 2>&1 >/dev/null)"; then
+    rm -f "$KEY_FILE" "$CERT_FILE"
+    fail "$(t "Failed to generate TLS certificate:" "Не удалось создать TLS-сертификат:") ${SSL_ERR}"
+  fi
   chmod 600 "$KEY_FILE"
   ok "$(t "TLS certificate created" "Сертификат создан")"
 fi
@@ -761,16 +793,42 @@ else
 fi
 
 python3 - "$CONFIG_FILE" << 'PY_RC'
-import datetime, pathlib, shutil, sys
+import datetime, os, pathlib, shutil, sys, tempfile
 p = pathlib.Path(sys.argv[1])
 p.parent.mkdir(parents=True, exist_ok=True)
 today = datetime.date.today().strftime("%Y%m%d")
+
+def atomic_write(target: pathlib.Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".")
+    tmp = pathlib.Path(tmp_name)
+    try:
+        if target.exists():
+            os.fchmod(fd, target.stat().st_mode & 0o777)
+        else:
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, target)
+
 if p.exists():
     txt = p.read_text(encoding="utf-8", errors="replace")
-    if "SystemUserEnabled=true" in txt:
+    lines = txt.splitlines()
+    in_gen = False
+    already_enabled = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_gen = (s.lower() == "[general]")
+            continue
+        if in_gen and not s.startswith(("#", ";")) and s.replace(" ", "") == "SystemUserEnabled=true":
+            already_enabled = True
+            break
+    if already_enabled:
         sys.exit(0)
     shutil.copy2(p, p.with_name(p.name + f".bak_{today}"))
-    lines = txt.splitlines()
     out = []
     in_gen = False
     wrote = False
@@ -783,7 +841,7 @@ if p.exists():
             in_gen = (s.lower() == "[general]")
             out.append(line)
             continue
-        if in_gen and s.startswith("SystemUserEnabled="):
+        if in_gen and not s.startswith(("#", ";")) and s.startswith("SystemUserEnabled="):
             if not wrote:
                 out.append("SystemUserEnabled=true")
                 wrote = True
@@ -795,9 +853,9 @@ if p.exists():
                 out.append("")
             out.append("[General]")
         out.append("SystemUserEnabled=true")
-    p.write_text("\n".join(out) + "\n", encoding="utf-8")
+    atomic_write(p, "\n".join(out) + "\n")
 else:
-    p.write_text("[General]\nSystemUserEnabled=true\n", encoding="utf-8")
+    atomic_write(p, "[General]\nSystemUserEnabled=true\n")
 PY_RC
 ok "$(t "Configured ~/.config/krdpserverrc (SystemUserEnabled=true)" "Настроен ~/.config/krdpserverrc (SystemUserEnabled=true)")"
 
@@ -873,7 +931,7 @@ fi
   cat << UNIT_EOF
 [Unit]
 Description=VoyagerRDP Server (KDE Plasma 6 Wayland)
-After=plasma-workspace.target
+After=plasma-core.target
 
 [Service]
 Type=simple
@@ -933,7 +991,7 @@ fi
 
 IP="$(get_primary_ip)"
 RDP_FILE="$DATA_DIR/VoyagerRDP.rdp"
-cat > "$RDP_FILE" << RDP_EOF
+(umask 077; cat > "$RDP_FILE" << RDP_EOF
 full address:s:${IP}:${CHOSEN_PORT}
 username:s:${USER}
 use multimon:i:1
@@ -948,10 +1006,11 @@ audiomode:i:0
 audiocapturemode:i:0
 redirectclipboard:i:1
 RDP_EOF
-chmod 644 "$RDP_FILE"
+)
+chmod 600 "$RDP_FILE"
 if [[ -d "$HOME/Desktop" ]]; then
   cp -f "$RDP_FILE" "$HOME/Desktop/VoyagerRDP.rdp"
-  chmod 644 "$HOME/Desktop/VoyagerRDP.rdp"
+  chmod 600 "$HOME/Desktop/VoyagerRDP.rdp"
 fi
 ok "$(t "Ready-to-use Windows client shortcut saved" "Готовый ярлык для Windows сохранён"): $RDP_FILE"
 if [[ "$LANG_MODE" == "ru" ]]; then

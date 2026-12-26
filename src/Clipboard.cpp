@@ -5,6 +5,10 @@
 #include "Clipboard.h"
 
 #include <atomic>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <vector>
 
 #include <freerdp/freerdp.h>
 #include <freerdp/peer.h>
@@ -19,6 +23,11 @@ using namespace Qt::StringLiterals;
 
 namespace KRdp
 {
+
+namespace
+{
+constexpr uint32_t kMaxClipboardBytes = 16u * 1024u * 1024u;
+}
 
 class KRDP_NO_EXPORT Clipboard::Private
 {
@@ -37,57 +46,50 @@ public:
     uint32_t onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA_REQUEST *formatDataRequest);
     uint32_t onClientFormatDataResponse(const CLIPRDR_FORMAT_DATA_RESPONSE *formatDataResponse);
 
-    RdpConnection *session;
+    RdpConnection *session = nullptr;
 
     CliprdrServerContextPtr clipContext = CliprdrServerContextPtr(nullptr, cliprdr_server_context_free);
 
     std::atomic<bool> enabled{false};
+    std::atomic<bool> closing{false};
+    std::mutex dataMutex;
     std::unique_ptr<const QMimeData> serverData;
     std::unique_ptr<QMimeData> clientData;
 
-    template<typename>
-    struct function_arg_trait;
-    template<typename Argument>
-    struct function_arg_trait<uint32_t (Private::*)(Argument)> {
-        typedef Argument argument_t;
-    };
-
-    template<auto func>
-    inline static UINT processInMainThread(Clipboard *clipboard, function_arg_trait<decltype(func)>::argument_t packet)
-    {
-        uint32_t channelState = CHANNEL_RC_OK;
-        if (!clipboard) {
-            return channelState;
-        }
-        QMetaObject::invokeMethod(
-            clipboard,
-            [clipboard](function_arg_trait<decltype(func)>::argument_t packet) {
-                return ((*clipboard->d).*func)(packet);
-            },
-            Qt::BlockingQueuedConnection,
-            qReturnArg(channelState),
-            packet);
-        return channelState;
-    }
-
     static UINT clientFormatList(CliprdrServerContext *context, const CLIPRDR_FORMAT_LIST *formatList)
     {
-        return processInMainThread<&Private::onClientFormatList>(reinterpret_cast<Clipboard *>(context->custom), formatList);
+        auto *clipboard = context ? reinterpret_cast<Clipboard *>(context->custom) : nullptr;
+        if (!clipboard || clipboard->d->closing.load(std::memory_order_acquire) || !clipboard->d->enabled.load(std::memory_order_acquire)) {
+            return CHANNEL_RC_OK;
+        }
+        return clipboard->d->onClientFormatList(formatList);
     }
 
     static UINT clientFormatListResponse(CliprdrServerContext *context, const CLIPRDR_FORMAT_LIST_RESPONSE *formatListResponse)
     {
-        return processInMainThread<&Private::onClientFormatListResponse>(reinterpret_cast<Clipboard *>(context->custom), formatListResponse);
+        auto *clipboard = context ? reinterpret_cast<Clipboard *>(context->custom) : nullptr;
+        if (!clipboard || clipboard->d->closing.load(std::memory_order_acquire) || !clipboard->d->enabled.load(std::memory_order_acquire)) {
+            return CHANNEL_RC_OK;
+        }
+        return clipboard->d->onClientFormatListResponse(formatListResponse);
     }
 
     static UINT clientFormatDataRequest(CliprdrServerContext *context, const CLIPRDR_FORMAT_DATA_REQUEST *formatDataRequest)
     {
-        return processInMainThread<&Private::onClientFormatDataRequest>(reinterpret_cast<Clipboard *>(context->custom), formatDataRequest);
+        auto *clipboard = context ? reinterpret_cast<Clipboard *>(context->custom) : nullptr;
+        if (!clipboard || clipboard->d->closing.load(std::memory_order_acquire) || !clipboard->d->enabled.load(std::memory_order_acquire)) {
+            return CHANNEL_RC_OK;
+        }
+        return clipboard->d->onClientFormatDataRequest(formatDataRequest);
     }
 
     static UINT clientFormatDataResponse(CliprdrServerContext *context, const CLIPRDR_FORMAT_DATA_RESPONSE *formatDataResponse)
     {
-        return processInMainThread<&Private::onClientFormatDataResponse>(reinterpret_cast<Clipboard *>(context->custom), formatDataResponse);
+        auto *clipboard = context ? reinterpret_cast<Clipboard *>(context->custom) : nullptr;
+        if (!clipboard || clipboard->d->closing.load(std::memory_order_acquire) || !clipboard->d->enabled.load(std::memory_order_acquire)) {
+            return CHANNEL_RC_OK;
+        }
+        return clipboard->d->onClientFormatDataResponse(formatDataResponse);
     }
 };
 
@@ -100,11 +102,12 @@ Clipboard::Clipboard(RdpConnection *session)
 
 Clipboard::~Clipboard()
 {
+    close();
 }
 
 bool Clipboard::initialize()
 {
-    if (d->clipContext && d->enabled.load()) {
+    if (d->clipContext && d->enabled.load(std::memory_order_acquire)) {
         return true;
     }
 
@@ -116,6 +119,7 @@ bool Clipboard::initialize()
 
     auto peerContext = reinterpret_cast<PeerContext *>(peer->context);
 
+    d->closing.store(false, std::memory_order_release);
     d->clipContext = Private::CliprdrServerContextPtr{cliprdr_server_context_new(peerContext->virtualChannelManager), cliprdr_server_context_free};
     if (!d->clipContext) {
         qCWarning(KRDP) << "Failed creating Clipboard context";
@@ -144,47 +148,68 @@ bool Clipboard::initialize()
         return false;
     };
 
-    d->enabled.store(true);
+    d->enabled.store(true, std::memory_order_release);
 
     return true;
 }
 
 bool Clipboard::enabled()
 {
-    return d->enabled.load();
+    return d->enabled.load(std::memory_order_acquire);
 }
 
 void Clipboard::close()
 {
+    d->enabled.store(false, std::memory_order_release);
+    d->closing.store(true, std::memory_order_release);
+
     if (!d->clipContext) {
         return;
     }
 
     if (d->clipContext->Stop(d->clipContext.get())) {
         qCWarning(KRDP) << "Could not stop Clipboard context";
-        return;
-    };
-    d->enabled.store(false);
+    }
+    d->clipContext.reset();
 }
 
 void Clipboard::setServerData(const QMimeData *data)
 {
-    if (d->serverData.get() == data) {
-        return;
+    std::unique_ptr<QMimeData> copy;
+    const bool hasText = (data && data->hasText());
+    if (hasText) {
+        copy = std::make_unique<QMimeData>();
+        copy->setText(data->text());
     }
 
-    d->serverData.reset(data);
-    QMetaObject::invokeMethod(this, &Clipboard::sendServerData, Qt::QueuedConnection);
+    {
+        std::lock_guard lock(d->dataMutex);
+        d->serverData = std::move(copy);
+    }
+
+    if (hasText) {
+        QMetaObject::invokeMethod(this, &Clipboard::sendServerData, Qt::QueuedConnection);
+    }
 }
 
 std::unique_ptr<QMimeData> Clipboard::getClipboard() const
 {
+    std::lock_guard lock(d->dataMutex);
     return std::move(d->clientData);
 }
 
 void Clipboard::sendServerData()
 {
-    if (!d->serverData || !d->serverData->hasText() || !d->enabled.load() || !d->clipContext) {
+    if (!d->enabled.load(std::memory_order_acquire) || d->closing.load(std::memory_order_acquire) || !d->clipContext) {
+        return;
+    }
+
+    bool hasText = false;
+    {
+        std::lock_guard lock(d->dataMutex);
+        hasText = (d->serverData && d->serverData->hasText());
+    }
+    if (!hasText) {
         return;
     }
 
@@ -202,15 +227,22 @@ void Clipboard::sendServerData()
 
 uint32_t Clipboard::Private::onClientFormatList(const CLIPRDR_FORMAT_LIST *formatList)
 {
-    if (!formatList || !clipContext) {
+    if (!formatList || !clipContext || closing.load(std::memory_order_acquire) || !enabled.load(std::memory_order_acquire)) {
+        return CHANNEL_RC_OK;
+    }
+
+    // Acknowledge the client's format list before requesting format data (required by CLIPRDR protocol).
+    CLIPRDR_FORMAT_LIST_RESPONSE response = {};
+    response.common.msgType = CB_FORMAT_LIST_RESPONSE;
+    response.common.msgFlags = CB_RESPONSE_OK;
+    clipContext->ServerFormatListResponse(clipContext.get(), &response);
+
+    if (!formatList->formats) {
         return CHANNEL_RC_OK;
     }
 
     for (uint32_t i = 0; i < formatList->numFormats; ++i) {
-        if (!formatList->formats) {
-            break;
-        }
-        auto format = formatList->formats[i];
+        const auto format = formatList->formats[i];
 
         switch (format.formatId) {
         case CF_TEXT:
@@ -219,34 +251,43 @@ uint32_t Clipboard::Private::onClientFormatList(const CLIPRDR_FORMAT_LIST *forma
             CLIPRDR_FORMAT_DATA_REQUEST formatDataRequest{.common = CLIPRDR_HEADER({.msgType = CB_FORMAT_DATA_REQUEST, .msgFlags = 0, .dataLen = 4}),
                                                           .requestedFormatId = CF_UNICODETEXT};
             clipContext->ServerFormatDataRequest(clipContext.get(), &formatDataRequest);
-            break;
+            return CHANNEL_RC_OK;
         }
         default:
             break;
         }
     }
 
-    // Acknowledge the client's format list (required by CLIPRDR protocol)
-    CLIPRDR_FORMAT_LIST_RESPONSE response = {};
-    response.common.msgType = CB_FORMAT_LIST_RESPONSE;
-    response.common.msgFlags = CB_RESPONSE_OK;
-    clipContext->ServerFormatListResponse(clipContext.get(), &response);
-
     return CHANNEL_RC_OK;
 }
 
 uint32_t Clipboard::Private::onClientFormatListResponse(const CLIPRDR_FORMAT_LIST_RESPONSE *formatListResponse)
 {
+    Q_UNUSED(formatListResponse);
     return CHANNEL_RC_OK;
 }
 
 uint32_t Clipboard::Private::onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA_REQUEST *formatDataRequest)
 {
-    if (!formatDataRequest || !clipContext) {
+    if (!formatDataRequest || !clipContext || closing.load(std::memory_order_acquire) || !enabled.load(std::memory_order_acquire)) {
         return CHANNEL_RC_OK;
     }
 
-    if (!serverData || !serverData->hasText() || formatDataRequest->requestedFormatId != CF_UNICODETEXT) {
+    bool hasText = false;
+    QString text;
+    if (formatDataRequest->requestedFormatId == CF_UNICODETEXT) {
+        std::lock_guard lock(dataMutex);
+        if (serverData && serverData->hasText()) {
+            text = serverData->text();
+            hasText = true;
+        }
+    }
+
+    const uint64_t requiredBytes = (static_cast<uint64_t>(text.length()) + 1u) * 2u;
+    if (!hasText || requiredBytes > kMaxClipboardBytes || requiredBytes > std::numeric_limits<uint32_t>::max()) {
+        if (hasText && requiredBytes > kMaxClipboardBytes) {
+            qCWarning(KRDP) << "Clipboard text exceeds maximum allowed size:" << requiredBytes << "bytes";
+        }
         CLIPRDR_FORMAT_DATA_RESPONSE response = {};
         response.common.msgType = CB_FORMAT_DATA_RESPONSE;
         response.common.msgFlags = CB_RESPONSE_FAIL;
@@ -256,14 +297,13 @@ uint32_t Clipboard::Private::onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA
         return CHANNEL_RC_OK;
     }
 
-    auto text = serverData->text();
     // CF_UNICODETEXT requires null-terminated UTF-16LE
-    QByteArray utf16Data(reinterpret_cast<const char *>(text.utf16()), (text.length() + 1) * 2);
+    QByteArray utf16Data(reinterpret_cast<const char *>(text.utf16()), static_cast<qsizetype>(requiredBytes));
 
     CLIPRDR_FORMAT_DATA_RESPONSE response = {};
     response.common.msgType = CB_FORMAT_DATA_RESPONSE;
     response.common.msgFlags = CB_RESPONSE_OK;
-    response.common.dataLen = utf16Data.size();
+    response.common.dataLen = static_cast<uint32_t>(utf16Data.size());
     response.requestedFormatData = reinterpret_cast<const BYTE *>(utf16Data.constData());
 
     clipContext->ServerFormatDataResponse(clipContext.get(), &response);
@@ -273,7 +313,7 @@ uint32_t Clipboard::Private::onClientFormatDataRequest(const CLIPRDR_FORMAT_DATA
 
 uint32_t Clipboard::Private::onClientFormatDataResponse(const CLIPRDR_FORMAT_DATA_RESPONSE *formatDataResponse)
 {
-    if (!formatDataResponse) {
+    if (!formatDataResponse || closing.load(std::memory_order_acquire) || !enabled.load(std::memory_order_acquire)) {
         return CHANNEL_RC_OK;
     }
 
@@ -281,17 +321,58 @@ uint32_t Clipboard::Private::onClientFormatDataResponse(const CLIPRDR_FORMAT_DAT
         return CHANNEL_RC_OK;
     }
 
-    if (formatDataResponse->common.dataLen < 4 || !formatDataResponse->requestedFormatData) {
-        clientData.reset();
-        Q_EMIT q->clientDataChanged();
+    const uint32_t dataLen = formatDataResponse->common.dataLen;
+    if (dataLen > kMaxClipboardBytes) {
+        qCWarning(KRDP) << "Client clipboard payload exceeds maximum allowed size:" << dataLen << "bytes";
+        return CHANNEL_RC_OK;
+    }
+
+    if (dataLen < 2 || !formatDataResponse->requestedFormatData) {
+        {
+            std::lock_guard lock(dataMutex);
+            clientData.reset();
+        }
+        if (!closing.load(std::memory_order_acquire)) {
+            QMetaObject::invokeMethod(q, &Clipboard::clientDataChanged, Qt::QueuedConnection);
+        }
         return CHANNEL_RC_OK; // empty string
     }
-    const qsizetype nCharacters = qsizetype(formatDataResponse->common.dataLen / 2) - 1; // Each char16_t is 2 bytes, plus null terminator
 
-    clientData.reset(new QMimeData());
+    const uint8_t *raw = formatDataResponse->requestedFormatData;
+    qsizetype nCharacters = qsizetype(dataLen / 2);
+    if (nCharacters > 0 && raw[(nCharacters - 1) * 2] == 0 && raw[(nCharacters - 1) * 2 + 1] == 0) {
+        --nCharacters;
+    }
 
-    clientData->setText(QString::fromUtf16(reinterpret_cast<const char16_t *>(formatDataResponse->requestedFormatData), nCharacters));
-    Q_EMIT q->clientDataChanged();
+    QString text;
+    if (nCharacters > 0) {
+        std::vector<char16_t> aligned(static_cast<size_t>(nCharacters));
+        std::memcpy(aligned.data(), raw, static_cast<size_t>(nCharacters) * sizeof(char16_t));
+        bool anyNonZero = false;
+        for (char16_t ch : aligned) {
+            if (ch != 0) {
+                anyNonZero = true;
+                break;
+            }
+        }
+        if (anyNonZero) {
+            text = QString::fromUtf16(aligned.data(), nCharacters);
+        }
+    }
+
+    {
+        std::lock_guard lock(dataMutex);
+        if (text.isEmpty()) {
+            clientData.reset();
+        } else {
+            auto mime = std::make_unique<QMimeData>();
+            mime->setText(text);
+            clientData = std::move(mime);
+        }
+    }
+    if (!closing.load(std::memory_order_acquire)) {
+        QMetaObject::invokeMethod(q, &Clipboard::clientDataChanged, Qt::QueuedConnection);
+    }
 
     return CHANNEL_RC_OK;
 }

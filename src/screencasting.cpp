@@ -29,17 +29,23 @@ public:
     void zkde_screencast_stream_unstable_v1_created(uint32_t node) override
     {
         m_nodeId = node;
-        Q_EMIT q->created(node);
+        if (q) {
+            Q_EMIT q->created(node);
+        }
     }
 
     void zkde_screencast_stream_unstable_v1_closed() override
     {
-        Q_EMIT q->closed();
+        if (q) {
+            Q_EMIT q->closed();
+        }
     }
 
     void zkde_screencast_stream_unstable_v1_failed(const QString &error) override
     {
-        Q_EMIT q->failed(error);
+        if (q) {
+            Q_EMIT q->failed(error);
+        }
     }
 
     uint m_nodeId = 0;
@@ -164,6 +170,7 @@ ScreencastingStream *Screencasting::createVirtualMonitorStream(const QString &na
 
     auto stream = new ScreencastingStream(this);
     stream->d->init(d->stream_virtual_output(name, resolution.width(), resolution.height(), wl_fixed_from_double(dpr), mode));
+    stream->d->m_size = resolution;
     return stream;
 }
 

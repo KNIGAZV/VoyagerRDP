@@ -15,6 +15,8 @@
 #include <QDBusPendingCallWatcher>
 #include <QDBusReply>
 #include <QDir>
+#include <QFile>
+#include <QFileDevice>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
@@ -71,8 +73,8 @@ void KRDPServerConfig::readPasswordFromWallet(const QString &user)
         return;
     }
     const auto readJob = new QKeychain::ReadPasswordJob(passwordServiceName, this);
-    readJob->setKey(QLatin1StringView(user.toLatin1()));
-    connect(readJob, &QKeychain::ReadPasswordJob::finished, this, [this, user, readJob]() {
+    readJob->setKey(user);
+    connect(readJob, &QKeychain::Job::finished, this, [this, user, readJob]() {
         if (readJob->error() != QKeychain::Error::NoError) {
             qWarning(KRDPKCM) << "requestPassword: Failed to read password of " << user << " because of error: " << readJob->errorString();
             Q_EMIT keychainError(readJob->errorString());
@@ -85,42 +87,46 @@ void KRDPServerConfig::readPasswordFromWallet(const QString &user)
 
 void KRDPServerConfig::writePasswordToWallet(const QString &user, const QString &password)
 {
-    const auto writeJob = new QKeychain::WritePasswordJob(passwordServiceName);
-    writeJob->setKey(QLatin1StringView(user.toLatin1()));
+    const auto writeJob = new QKeychain::WritePasswordJob(passwordServiceName, this);
+    writeJob->setKey(user);
     writeJob->setTextData(password);
+    connect(writeJob, &QKeychain::Job::finished, this, [this, user, writeJob]() {
+        if (writeJob->error() != QKeychain::Error::NoError) {
+            qWarning(KRDPKCM) << "requestPassword: Failed to write password of " << user << " because of error: " << writeJob->errorString();
+            Q_EMIT keychainError(writeJob->errorString());
+        }
+    });
     writeJob->start();
-    if (writeJob->error() != QKeychain::Error::NoError) {
-        qWarning(KRDPKCM) << "requestPassword: Failed to write password of " << user << " because of error: " << writeJob->errorString();
-        Q_EMIT keychainError(writeJob->errorString());
-    }
 }
 
 void KRDPServerConfig::deletePasswordFromWallet(const QString &user)
 {
-    const auto deleteJob = new QKeychain::DeletePasswordJob(passwordServiceName);
-    deleteJob->setKey(QLatin1StringView(user.toLatin1()));
+    const auto deleteJob = new QKeychain::DeletePasswordJob(passwordServiceName, this);
+    deleteJob->setKey(user);
+    connect(deleteJob, &QKeychain::Job::finished, this, [this, user, deleteJob]() {
+        if (deleteJob->error() != QKeychain::Error::NoError) {
+            qWarning(KRDPKCM) << "requestPassword: Failed to delete password of " << user << " because of error: " << deleteJob->errorString();
+            Q_EMIT keychainError(deleteJob->errorString());
+        }
+    });
     deleteJob->start();
-    if (deleteJob->error() != QKeychain::Error::NoError) {
-        qWarning(KRDPKCM) << "requestPassword: Failed to delete password of " << user << " because of error: " << deleteJob->errorString();
-        Q_EMIT keychainError(deleteJob->errorString());
-    }
 }
 
 void KRDPServerConfig::addUser(const QString &username, const QString &password)
 {
-    if (!username.isEmpty()) {
+    if (!username.isEmpty() && !userExists(username)) {
         auto userList = m_usersModel->users();
         userList.append(username);
         writePasswordToWallet(username, password);
         m_usersModel->setUsers(userList);
+        save();
     }
-    save();
 }
 
 void KRDPServerConfig::modifyUser(const QString &oldUsername, const QString &newUsername, const QString &newPassword)
 {
     // Don't do anything if the new user is already in the list as a failsafe
-    if (userExists(newUsername)) {
+    if (!newUsername.isEmpty() && userExists(newUsername)) {
         return;
     }
     // If we have new username, we're removing the old one and adding the new one
@@ -130,9 +136,23 @@ void KRDPServerConfig::modifyUser(const QString &oldUsername, const QString &new
             userList.removeAll(oldUsername);
         }
         userList.append(newUsername);
-        deletePasswordFromWallet(oldUsername);
-        writePasswordToWallet(newUsername, newPassword);
-        m_usersModel->setUsers(userList);
+        const auto writeJob = new QKeychain::WritePasswordJob(passwordServiceName, this);
+        writeJob->setKey(newUsername);
+        writeJob->setTextData(newPassword);
+        connect(writeJob, &QKeychain::Job::finished, this, [this, oldUsername, newUsername, userList, writeJob]() {
+            if (writeJob->error() != QKeychain::Error::NoError) {
+                qWarning(KRDPKCM) << "requestPassword: Failed to write password of " << newUsername << " because of error: " << writeJob->errorString();
+                Q_EMIT keychainError(writeJob->errorString());
+                return;
+            }
+            if (!oldUsername.isEmpty()) {
+                deletePasswordFromWallet(oldUsername);
+            }
+            m_usersModel->setUsers(userList);
+            save();
+        });
+        writeJob->start();
+        return;
     }
     // We change the password of the old user
     else {
@@ -290,9 +310,12 @@ void KRDPServerConfig::generateCertificate()
     if (!m_serverSettings->certificate().isEmpty() || !m_serverSettings->certificateKey().isEmpty()) {
         return;
     }
-    QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)).mkpath(u"krdpserver"_s);
-    QString certificatePath(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/krdpserver/krdp.crt"_s);
-    QString certificateKeyPath(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/krdpserver/krdp.key"_s);
+    const QString dataDir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + u"/krdpserver"_s;
+    QDir().mkpath(dataDir);
+    QFile::setPermissions(dataDir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const QString certificatePath = dataDir + u"/krdp.crt"_s;
+    const QString certificateKeyPath = dataDir + u"/krdp.key"_s;
+    const QString cn = hostName().isEmpty() ? u"krdp"_s : hostName();
     qDebug(KRDPKCM) << "Generating certificate files to: " << certificatePath << " and " << certificateKeyPath;
     QProcess sslProcess;
     sslProcess.start(u"openssl"_s,
@@ -301,29 +324,32 @@ void KRDPServerConfig::generateCertificate()
                          u"-nodes"_s,
                          u"-new"_s,
                          u"-x509"_s,
+                         u"-subj"_s,
+                         u"/CN="_s + cn,
                          u"-keyout"_s,
                          certificateKeyPath,
                          u"-out"_s,
                          certificatePath,
                          u"-days"_s,
-                         u"1"_s,
+                         u"365"_s,
                          u"-batch"_s,
                      });
-    sslProcess.waitForFinished();
+    const bool finished = sslProcess.waitForFinished();
+    const bool ok = finished && sslProcess.exitStatus() == QProcess::NormalExit && sslProcess.exitCode() == 0
+        && QFileInfo::exists(certificatePath) && QFileInfo::exists(certificateKeyPath);
 
-    m_serverSettings->setCertificate(certificatePath);
-    m_serverSettings->setCertificateKey(certificateKeyPath);
-
-    // Check that the path is valid
-    if (QFileInfo::exists(certificatePath) && QFileInfo::exists(certificateKeyPath)) {
+    if (ok) {
+        QFile::setPermissions(certificateKeyPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        m_serverSettings->setCertificate(certificatePath);
+        m_serverSettings->setCertificateKey(certificateKeyPath);
+        m_serverSettings->save();
         qDebug(KRDPKCM) << "Certificate generated; ready to accept connections.";
         Q_EMIT generateCertificateSucceeded();
     } else {
-        qCritical(KRDPKCM) << "Could not generate a certificate. A valid TLS certificate and key should be provided.";
+        qCritical(KRDPKCM) << "Could not generate a certificate. A valid TLS certificate and key should be provided."
+                           << sslProcess.readAllStandardError();
         Q_EMIT generateCertificateFailed();
     }
-
-    m_serverSettings->save();
 }
 
 void KRDPServerConfig::updateServerStatus()
@@ -347,8 +373,13 @@ void KRDPServerConfig::updateServerStatus()
             auto idWatcher = new QDBusPendingCallWatcher(pcall, this);
             connect(idWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
                 QDBusPendingReply<QDBusVariant> reply(*w);
-                const auto replyString = QString::fromUtf8(reply.value().variant().toByteArray().toHex());
-                setErrorMessage(getLastJournalEntries(u"app-org.kde.krdpserver.service"_s, replyString).join("\n"_L1));
+                if (!reply.isError()) {
+                    const auto replyString = QString::fromUtf8(reply.value().variant().toByteArray().toHex());
+                    setErrorMessage(getLastJournalEntries(u"app-org.kde.krdpserver.service"_s, replyString).join("\n"_L1));
+                } else {
+                    qWarning(KRDPKCM) << "Failed to query InvocationID:" << reply.error().message();
+                }
+                w->deleteLater();
             });
 
             setServerStatus(SystemdService::Status::Failed);
@@ -416,8 +447,10 @@ QString KRDPServerConfig::journalValue(sd_journal *journal, const QString &field
 QStringList KRDPServerConfig::getLastJournalEntries(const QString &unit, const QString &invocationId)
 {
     sd_journal *journal = nullptr;
-    auto cleanup = qScopeGuard([journal] {
-        sd_journal_close(journal);
+    auto cleanup = qScopeGuard([&journal] {
+        if (journal) {
+            sd_journal_close(journal);
+        }
     });
 
     int returnValue = sd_journal_open(&journal, (SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_CURRENT_USER));
@@ -482,7 +515,7 @@ QStringList KRDPServerConfig::getLastJournalEntries(const QString &unit, const Q
 
     QStringList reply;
 
-    while (sd_journal_previous(journal) != 0) {
+    while (reply.size() < 200 && sd_journal_previous(journal) > 0) {
         // Get the message itself
         reply << journalValue(journal, "MESSAGE"_L1);
     }

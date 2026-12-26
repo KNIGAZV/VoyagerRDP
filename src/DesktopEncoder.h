@@ -2,6 +2,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDebug>
 #include <QImage>
 #include <QRect>
 #include <QSize>
@@ -146,11 +147,6 @@ public:
             framePtr->flags &= ~AV_FRAME_FLAG_KEY;
         }
 
-        int ret = avcodec_send_frame(m_codec.get(), framePtr);
-        if (ret < 0) {
-            return failOptional(QStringLiteral("avcodec_send_frame: ") + ffError(ret));
-        }
-
         if (!m_packet) {
             m_packet.reset(av_packet_alloc());
             if (!m_packet) {
@@ -160,19 +156,39 @@ public:
 
         Encoded result;
         AVPacket *packet = m_packet.get();
-        while ((ret = avcodec_receive_packet(m_codec.get(), packet)) >= 0) {
-            if (!isAnnexB(packet)) {
+        auto drainPackets = [&](Encoded &out) -> bool {
+            int r = 0;
+            while ((r = avcodec_receive_packet(m_codec.get(), packet)) >= 0) {
+                if (!isAnnexB(packet)) {
+                    av_packet_unref(packet);
+                    setError(QStringLiteral("encoder returned a non-Annex-B packet"));
+                    return false;
+                }
+                out.annexB.append(reinterpret_cast<const char *>(packet->data), packet->size);
+                out.keyFrame = out.keyFrame || (packet->flags & AV_PKT_FLAG_KEY);
                 av_packet_unref(packet);
-                return failOptional(QStringLiteral("encoder returned a non-Annex-B packet"));
             }
-            result.annexB.append(reinterpret_cast<const char *>(packet->data), packet->size);
-            result.keyFrame = result.keyFrame || (packet->flags & AV_PKT_FLAG_KEY);
-            av_packet_unref(packet);
+            if (r != AVERROR(EAGAIN) && r != AVERROR_EOF) {
+                setError(QStringLiteral("avcodec_receive_packet: ") + ffError(r));
+                return false;
+            }
+            return true;
+        };
+
+        int ret = avcodec_send_frame(m_codec.get(), framePtr);
+        if (ret == AVERROR(EAGAIN)) {
+            if (!drainPackets(result)) {
+                return std::nullopt;
+            }
+            ret = avcodec_send_frame(m_codec.get(), framePtr);
+        }
+        if (ret < 0) {
+            return failOptional(QStringLiteral("avcodec_send_frame: ") + ffError(ret));
+        }
+        if (!drainPackets(result)) {
+            return std::nullopt;
         }
         m_lastEncodeMs = std::chrono::duration<double, std::milli>(Clock::now() - tEncode0).count();
-        if (ret != AVERROR(EAGAIN) && ret != AVERROR_EOF) {
-            return failOptional(QStringLiteral("avcodec_receive_packet: ") + ffError(ret));
-        }
         return result;
     }
 
@@ -250,29 +266,37 @@ private:
         }
     }
 
+    void setCodecOpt(const char *name, const char *value)
+    {
+        const int ret = av_opt_set(m_codec->priv_data, name, value, 0);
+        if (ret < 0) {
+            qWarning() << "DesktopEncoder: av_opt_set(" << name << "=" << value << ") failed:" << ffError(ret);
+        }
+    }
+
     void configureRateControl(int bitrate, bool hardware)
     {
         m_codec->bit_rate = 0;
         m_codec->rc_max_rate = bitrate;
         if (hardware) {
             m_codec->rc_buffer_size = std::max(bitrate / 5, 2000000);
-            av_opt_set(m_codec->priv_data, "preset", "p1", 0);
-            av_opt_set(m_codec->priv_data, "tune", "ull", 0);
-            av_opt_set(m_codec->priv_data, "rc", "vbr", 0);
+            setCodecOpt("preset", "p1");
+            setCodecOpt("tune", "ull");
+            setCodecOpt("rc", "vbr");
             const QByteArray cq = qEnvironmentVariable("KRDP_NVENC_CQ", QStringLiteral("24")).toLatin1();
-            av_opt_set(m_codec->priv_data, "cq", cq.constData(), 0);
-            av_opt_set(m_codec->priv_data, "zerolatency", "1", 0);
-            av_opt_set(m_codec->priv_data, "delay", "0", 0);
-            av_opt_set(m_codec->priv_data, "forced-idr", "1", 0);
-            av_opt_set(m_codec->priv_data, "spatial-aq", "0", 0);
-            av_opt_set(m_codec->priv_data, "temporal-aq", "0", 0);
+            setCodecOpt("cq", cq.constData());
+            setCodecOpt("zerolatency", "1");
+            setCodecOpt("delay", "0");
+            setCodecOpt("forced-idr", "1");
+            setCodecOpt("spatial-aq", "0");
+            setCodecOpt("temporal-aq", "0");
         } else {
             m_codec->rc_buffer_size = std::max(bitrate / 2, 2000000);
             const QByteArray crf = qEnvironmentVariable("KRDP_X264_CRF", QStringLiteral("24")).toLatin1();
-            av_opt_set(m_codec->priv_data, "preset", "ultrafast", 0);
-            av_opt_set(m_codec->priv_data, "tune", "zerolatency", 0);
-            av_opt_set(m_codec->priv_data, "crf", crf.constData(), 0);
-            av_opt_set(m_codec->priv_data, "x264-params", "repeat-headers=1:annexb=1", 0);
+            setCodecOpt("preset", "ultrafast");
+            setCodecOpt("tune", "zerolatency");
+            setCodecOpt("crf", crf.constData());
+            setCodecOpt("x264-params", "repeat-headers=1:annexb=1");
         }
     }
 
@@ -296,6 +320,7 @@ private:
                     return failFrame(QStringLiteral("could not allocate AVFrame"));
                 }
             }
+            av_frame_unref(m_hwFrame.get());
             m_hwFrame->format = m_codec->pix_fmt;
             m_hwFrame->width = m_codec->width;
             m_hwFrame->height = m_codec->height;

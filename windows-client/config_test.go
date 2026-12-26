@@ -12,8 +12,12 @@ func TestSplitHostPort(t *testing.T) {
 		{"192.168.1.20", "192.168.1.20", "3389", "192.168.1.20"},
 		{"my-host.local:3395", "my-host.local", "3395", "my-host.local:3395"},
 		{"[::1]:3391", "::1", "3391", "[::1]:3391"},
+		{"[::1]", "::1", "3389", "[::1]:3389"},
 		{"::1", "::1", "3389", "[::1]:3389"},
 		{"  192.168.1.10:3391  ", "192.168.1.10", "3391", "192.168.1.10:3391"},
+		{"192.168.1.10:99999", "", "", ""},
+		{"192.168.1.10\r\nfoo:bar", "", "", ""},
+		{"192.168.1.10\x00:3389", "", "", ""},
 		{"", "", "", ""},
 	}
 	for _, tc := range cases {
@@ -37,7 +41,7 @@ func TestBuildRDP(t *testing.T) {
 		"dynamic resolution:i:1\r\n",
 		"redirectclipboard:i:1\r\n",
 		"audiomode:i:0\r\n",
-		"authentication level:i:0\r\n",
+		"authentication level:i:2\r\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in RDP output:\n%s", want, out)

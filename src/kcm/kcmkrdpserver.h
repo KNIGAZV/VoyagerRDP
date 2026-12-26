@@ -106,7 +106,7 @@ private:
     UsersModel *m_usersModel;
     Q_SLOT void servicePropertiesChanged();
     bool m_isH264Supported { false };
-    SystemdService::Status m_currentServerStatus;
+    SystemdService::Status m_currentServerStatus = SystemdService::Unknown;
     QString m_lastErrorMessage;
 
     template<typename Output, typename Input>

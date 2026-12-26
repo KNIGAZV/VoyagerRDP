@@ -61,6 +61,7 @@ public:
     RdpConnection *session;
     rdpInput *input = nullptr;
     QPointF lastMousePosition;
+    uint16_t pendingHighSurrogate = 0;
 };
 
 InputHandler::InputHandler(KRdp::RdpConnection *session)
@@ -96,7 +97,10 @@ bool InputHandler::synchronizeEvent(uint32_t /*flags*/)
 
 bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
 {
-    QPointF position = d->session->videoStream()->mapInput(QPointF(x,y));
+    if (!d->session || !d->session->videoStream()) {
+        return true;
+    }
+    QPointF position = d->session->videoStream()->mapInput(QPointF(x, y));
 
     // Track last known mouse position for wheel events from clients
     // that send (0,0) as the position (e.g. Microsoft Remote Desktop)
@@ -169,8 +173,11 @@ bool InputHandler::mouseEvent(uint16_t x, uint16_t y, uint16_t flags)
 
 bool InputHandler::extendedMouseEvent(uint16_t x, uint16_t y, uint16_t flags)
 {
+    if (!d->session || !d->session->videoStream()) {
+        return true;
+    }
     if (flags & PTR_FLAGS_MOVE) {
-        return mouseEvent(x, y, PTR_FLAGS_MOVE);
+        mouseEvent(x, y, PTR_FLAGS_MOVE);
     }
 
     Qt::MouseButton button = Qt::NoButton;
@@ -179,10 +186,11 @@ bool InputHandler::extendedMouseEvent(uint16_t x, uint16_t y, uint16_t flags)
     } else if (flags & PTR_XFLAGS_BUTTON2) {
         button = Qt::ForwardButton;
     } else {
-        return false;
+        return true;
     }
 
     const QPointF position = d->session->videoStream()->mapInput(QPointF(x, y));
+    d->lastMousePosition = position;
     std::shared_ptr<QMouseEvent> event;
     if (flags & PTR_XFLAGS_DOWN) {
         event = std::make_shared<QMouseEvent>(QEvent::MouseButtonPress, position, QPointF{}, button, button, Qt::KeyboardModifiers{});
@@ -196,12 +204,27 @@ bool InputHandler::extendedMouseEvent(uint16_t x, uint16_t y, uint16_t flags)
 
 bool InputHandler::keyboardEvent(uint16_t code, uint16_t flags)
 {
-    auto virtualCode = GetVirtualKeyCodeFromVirtualScanCode(flags & KBD_FLAGS_EXTENDED ? code | KBDEXT : code, 4);
-    virtualCode = flags & KBD_FLAGS_EXTENDED ? virtualCode | KBDEXT : virtualCode;
+    if (flags & KBD_FLAGS_EXTENDED1) {
+        // Pause/Break uses E1 prefix (scancode 0x1D -> VK_PAUSE).
+        if (code == 0x1D) {
+            const quint32 pauseCode = GetKeycodeFromVirtualKeyCode(VK_PAUSE, WINPR_KEYCODE_TYPE_EVDEV);
+            if (pauseCode != 0) {
+                auto type = (flags & KBD_FLAGS_RELEASE) ? QEvent::KeyRelease : QEvent::KeyPress;
+                Q_EMIT inputEvent(std::make_shared<QKeyEvent>(type, 0, Qt::KeyboardModifiers{}, pauseCode, 0, 0));
+            }
+        }
+        return true;
+    }
+
+    auto virtualCode = GetVirtualKeyCodeFromVirtualScanCode((flags & KBD_FLAGS_EXTENDED) ? (code | KBDEXT) : code, 4);
+    virtualCode = (flags & KBD_FLAGS_EXTENDED) ? (virtualCode | KBDEXT) : virtualCode;
 
     quint32 keycode = GetKeycodeFromVirtualKeyCode(virtualCode, WINPR_KEYCODE_TYPE_EVDEV);
+    if (keycode == 0) {
+        return true;
+    }
 
-    auto type = flags & KBD_FLAGS_RELEASE ? QEvent::KeyRelease : QEvent::KeyPress;
+    auto type = (flags & KBD_FLAGS_RELEASE) ? QEvent::KeyRelease : QEvent::KeyPress;
 
     auto event = std::make_shared<QKeyEvent>(type, 0, Qt::KeyboardModifiers{}, keycode, 0, 0);
     Q_EMIT inputEvent(event);
@@ -211,18 +234,36 @@ bool InputHandler::keyboardEvent(uint16_t code, uint16_t flags)
 
 bool InputHandler::unicodeKeyboardEvent(uint16_t code, uint16_t flags)
 {
-    const auto text = QString(QChar::fromUcs2(code));
-    const auto ucs4 = text.toUcs4();
-    if (ucs4.isEmpty()) {
+    const bool isRelease = (flags & KBD_FLAGS_RELEASE) != 0;
+    const QChar ch(code);
+    uint32_t codepoint = 0;
+
+    if (ch.isHighSurrogate()) {
+        if (!isRelease) {
+            d->pendingHighSurrogate = code;
+        }
         return true;
     }
+    if (ch.isLowSurrogate()) {
+        if (d->pendingHighSurrogate != 0) {
+            codepoint = QChar::surrogateToUcs4(d->pendingHighSurrogate, code);
+            if (isRelease) {
+                d->pendingHighSurrogate = 0;
+            }
+        } else {
+            return true;
+        }
+    } else {
+        d->pendingHighSurrogate = 0;
+        codepoint = code;
+    }
 
-    auto keysym = xkb_utf32_to_keysym(ucs4.first());
+    auto keysym = xkb_utf32_to_keysym(codepoint);
     if (!keysym) {
         return true;
     }
 
-    auto type = flags & KBD_FLAGS_RELEASE ? QEvent::KeyRelease : QEvent::KeyPress;
+    auto type = isRelease ? QEvent::KeyRelease : QEvent::KeyPress;
 
     auto event = std::make_shared<QKeyEvent>(type, 0, Qt::KeyboardModifiers{}, 0, keysym, 0);
     Q_EMIT inputEvent(event);

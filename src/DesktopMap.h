@@ -97,6 +97,7 @@ public:
 
     struct RenderCache {
         QImage buffer;
+        QList<QRect> lastTarget;
         struct MapLut {
             int sw = 0, sh = 0, dw = 0, dh = 0;
             std::vector<int> xMap;
@@ -120,9 +121,12 @@ public:
         }
 
         const QImage::Format targetFmt = rgba ? QImage::Format_RGBA8888_Premultiplied : QImage::Format_RGB32;
-        if (cache.buffer.size() != size || cache.buffer.format() != targetFmt) {
-            cache.buffer = QImage(size, targetFmt);
+        if (cache.buffer.size() != size || cache.buffer.format() != targetFmt || cache.lastTarget != target) {
+            if (cache.buffer.size() != size || cache.buffer.format() != targetFmt) {
+                cache.buffer = QImage(size, targetFmt);
+            }
             cache.buffer.fill(Qt::black);
+            cache.lastTarget = target;
         }
 
         const QImage converted = (bgrx || rgba) ? QImage() : frame.convertToFormat(QImage::Format_RGB32);

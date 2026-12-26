@@ -55,8 +55,8 @@ FormCard.FormCardPage {
             keychainErrorDialog.errorText = errorText;
             keychainErrorDialog.open();
         }
-        function onServerRunning(isServerRunning: bool): void {
-            enableServer.checked = isServerRunning;
+        function onServerStatusChanged(): void {
+            enableServer.checked = kcm.isServerRunning();
         }
     }
 
@@ -104,7 +104,7 @@ FormCard.FormCardPage {
                 id: enableServer
                 text: i18nc("@option:check", "Enable RDP Server")
                 checked: settings.autostart
-                onCheckedChanged: {
+                onToggled: {
                     kcm.toggleServer(enableServer.checked);
                     if (!enableServer.checked) {
                         // If we manually toggle the check off, always turn off the warning

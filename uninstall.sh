@@ -36,13 +36,14 @@ if [[ -x "$PREFIX_BIN/krdp-display-mode" ]]; then
   "$PREFIX_BIN/krdp-display-mode" restore-if-needed 2>/dev/null || true
 fi
 
-rm -f "$UNIT_FILE"
+rm -f "$UNIT_FILE" "$HOME/.config/systemd/user/krdp-enhanced.service.bak_"*
 systemctl --user daemon-reload 2>/dev/null || true
 
 echo "==> $(t "Removing installed files..." "Удаляю установленные файлы...")"
 rm -rf "$PREFIX_LIB"
 rm -f "$PREFIX_BIN/krdpserver-enhanced" "$PREFIX_BIN/krdpserver-enhanced.bin" \
-      "$PREFIX_BIN/krdp-display-mode" "$PREFIX_BIN/krdp-setup-sam" "$PREFIX_BIN/krdp-uninstall"
+      "$PREFIX_BIN/krdp-display-mode" "$PREFIX_BIN/krdp-setup-sam" "$PREFIX_BIN/krdp-uninstall" \
+      "$HOME/Desktop/VoyagerRDP.rdp" "/run/user/$(id -u)/krdp-"*
 
 for df in "$DESKTOP_ENHANCED" "$DESKTOP_FALLBACK"; do
   if [[ -f "$df" ]] && grep -q '^# Managed-By: VoyagerRDP' "$df"; then

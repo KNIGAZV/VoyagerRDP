@@ -27,7 +27,6 @@ BOOL newPeerContext(freerdp_peer *peer, rdpContext *context)
     peerContext->virtualChannelManager = WTSOpenServerA((LPSTR)peer->context);
     if (!peerContext->virtualChannelManager || peerContext->virtualChannelManager == INVALID_HANDLE_VALUE) {
         qCWarning(KRDP) << "Failed creating virtual channel manager";
-        freerdp_peer_context_free(peer);
         return FALSE;
     }
 
@@ -42,6 +41,8 @@ void freePeerContext(freerdp_peer * /*peer*/, rdpContext *context)
         return;
     }
 
-    WTSCloseServer(peerContext->virtualChannelManager);
-    peerContext->virtualChannelManager = nullptr;
+    if (peerContext->virtualChannelManager && peerContext->virtualChannelManager != INVALID_HANDLE_VALUE) {
+        WTSCloseServer(peerContext->virtualChannelManager);
+        peerContext->virtualChannelManager = nullptr;
+    }
 }

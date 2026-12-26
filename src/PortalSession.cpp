@@ -79,7 +79,7 @@ void PortalRequest::onStarted(QDBusPendingCallWatcher *watcher)
 
     const QString requestPath = reply.value().path();
     const bool connected = !requestPath.isEmpty()
-        && QDBusConnection::sessionBus().connect(QString{}, requestPath, dbusRequestInterface, dbusResponse, this, SLOT(onFinished(uint, QVariantMap)));
+        && QDBusConnection::sessionBus().connect(dbusService, requestPath, dbusRequestInterface, dbusResponse, this, SLOT(onFinished(uint, QVariantMap)));
     if (!connected) {
         m_callback(-1, {{QStringLiteral("errorMessage"), QStringLiteral("Could not subscribe to the portal request")}});
         deleteLater();
@@ -103,6 +103,7 @@ public:
     std::unique_ptr<OrgFreedesktopPortalScreenCastInterface> screencastInterface;
 
     bool ignoreNextSystemClipboardChange = false;
+    QString lastSentClipboardText;
 
     QDBusObjectPath sessionPath;
 };
@@ -125,16 +126,24 @@ PortalSession::PortalSession()
         }
 
         auto data = KSystemClipboard::instance()->mimeData(mode);
+        if (d->ignoreNextSystemClipboardChange) {
+            d->ignoreNextSystemClipboardChange = false;
+            const QString lastText = std::move(d->lastSentClipboardText);
+            d->lastSentClipboardText.clear();
+            if (!data || data->text() == lastText) {
+                return;
+            }
+        }
         if (!data || !data->hasText()) {
             return;
         }
 
         // RDP Clipboard only supports CF_UNICODETEXT; avoid synchronous reads of
         // unrelated MIME types (e.g. image/*) that stall the Qt main thread.
-        auto newData = new QMimeData();
-        newData->setText(data->text());
+        QMimeData newData;
+        newData.setText(data->text());
 
-        Q_EMIT clipboardDataChanged(newData);
+        Q_EMIT clipboardDataChanged(&newData);
     });
 
     if (!d->remoteInterface->isValid() || !d->screencastInterface->isValid()) {
@@ -153,8 +162,7 @@ PortalSession::~PortalSession()
     // Make sure to clear any modifier keys that were pressed when the session closed, otherwise
     // we risk those keys getting stuck and the original session becoming unusable.
     for (auto keycode : {KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA}) {
-        auto call = d->remoteInterface->NotifyKeyboardKeycode(d->sessionPath, QVariantMap{}, keycode, 0);
-        call.waitForFinished();
+        d->remoteInterface->NotifyKeyboardKeycode(d->sessionPath, QVariantMap{}, keycode, 0);
     }
 
     auto closeMessage = QDBusMessage::createMethodCall(dbusService, d->sessionPath.path(), dbusSessionInterface, QStringLiteral("Close"));
@@ -207,11 +215,12 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
     case QEvent::MouseMove: {
         auto me = std::static_pointer_cast<QMouseEvent>(event);
         const QSize streamSize = size();
-        if (streamSize.isEmpty()) {
+        const QSize logSize = logicalSize();
+        if (streamSize.isEmpty() || logSize.isEmpty()) {
             return;
         }
         auto position = me->position();
-        auto logicalPosition = QPointF{(position.x() / streamSize.width()) * logicalSize().width(), (position.y() / streamSize.height()) * logicalSize().height()};
+        auto logicalPosition = QPointF{(position.x() / streamSize.width()) * logSize.width(), (position.y() / streamSize.height()) * logSize.height()};
         d->remoteInterface->NotifyPointerMotionAbsolute(d->sessionPath, QVariantMap{}, encodedStream->nodeId(), logicalPosition.x(), logicalPosition.y());
         break;
     }
@@ -244,6 +253,8 @@ void PortalSession::sendEvent(const std::shared_ptr<QEvent> &event)
 
 void PortalSession::setClipboardData(std::unique_ptr<QMimeData> data)
 {
+    d->ignoreNextSystemClipboardChange = true;
+    d->lastSentClipboardText = (data && data->hasText()) ? data->text() : QString();
     // KSystemClipboard takes ownership
     if (data) {
         KSystemClipboard::instance()->setMimeData(data.release(), QClipboard::Clipboard);
@@ -260,7 +271,13 @@ void PortalSession::onCreateSession(uint code, const QVariantMap &result)
         return;
     }
 
-    d->sessionPath = QDBusObjectPath(result.value(QStringLiteral("session_handle")).toString());
+    const QString sessionHandle = result.value(QStringLiteral("session_handle")).toString();
+    if (sessionHandle.isEmpty()) {
+        qCWarning(KRDP) << "Portal returned an empty session handle";
+        Q_EMIT error();
+        return;
+    }
+    d->sessionPath = QDBusObjectPath(sessionHandle);
 
     static const uint PermissionsPersistUntilExplicitlyRevoked = 2;
 
@@ -334,8 +351,11 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
         return;
     }
 
-    KConfigGroup restorationGroup = KSharedConfig::openStateConfig(QStringLiteral("krdp-serverstaterc"))->group(QStringLiteral("General"));
-    restorationGroup.writeEntry("restorationToken", result.value(QStringLiteral("restore_token")));
+    const QVariant restoreTokenVar = result.value(QStringLiteral("restore_token"));
+    if (restoreTokenVar.isValid() && !restoreTokenVar.toString().isEmpty()) {
+        KConfigGroup restorationGroup = KSharedConfig::openStateConfig(QStringLiteral("krdp-serverstaterc"))->group(QStringLiteral("General"));
+        restorationGroup.writeEntry("restorationToken", restoreTokenVar);
+    }
 
     const auto streams = qdbus_cast<QList<PortalSessionStream>>(result.value(QStringLiteral("streams")));
     if (streams.isEmpty()) {
@@ -381,9 +401,9 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
         connect(encodedStream, &PipeWireEncodedStream::newPacket, this, &PortalSession::onPacketReceived);
         connect(encodedStream, &PipeWireEncodedStream::sizeChanged, this, &PortalSession::setSize);
         connect(encodedStream, &PipeWireEncodedStream::cursorChanged, this, &PortalSession::cursorUpdate);
-        QDBusConnection::sessionBus().connect(u"org.freedesktop.portal.Desktop"_s,
+        QDBusConnection::sessionBus().connect(dbusService,
                                               d->sessionPath.path(),
-                                              u"org.freedesktop.portal.Session"_s,
+                                              dbusSessionInterface,
                                               u"Closed"_s,
                                               this,
                                               SLOT(onSessionClosed()));
@@ -395,6 +415,7 @@ void KRdp::PortalSession::onSessionStarted(uint code, const QVariantMap &result)
 void PortalSession::onSessionClosed()
 {
     qCWarning(KRDP) << "Portal session was closed!";
+    d->sessionPath = QDBusObjectPath();
     Q_EMIT error();
 }
 

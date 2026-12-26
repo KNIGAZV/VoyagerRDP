@@ -344,6 +344,7 @@ public:
 
     std::mutex pendingFramesMutex;
 
+    std::mutex pacingMutex;
     FramePacing pacing;
     std::atomic_int requestedFrameRate = 60;
     std::condition_variable_any frameReady;
@@ -835,6 +836,7 @@ bool VideoStream::Private::sendGfxFrame(uint32_t id, RDPGFX_SURFACE_COMMAND *com
     }
     for (int i = 0; i < count; ++i) {
         if (gfxContext->SurfaceCommand(gfxContext.get(), &commands[i]) != CHANNEL_RC_OK) {
+            gfxContext->EndFrame(gfxContext.get(), &endFramePdu);
             return false;
         }
     }
@@ -970,6 +972,7 @@ bool VideoStream::initialize()
 
     if (!d->gfxContext->Open(d->gfxContext.get())) {
         qCWarning(KRDP) << "Could not open GFX context";
+        d->gfxContext.reset();
         return false;
     }
 
@@ -1004,9 +1007,13 @@ bool VideoStream::initialize()
                 if (d->frameQueue.isEmpty()) {
                     continue;
                 }
-                // Always pick the newest raw snapshot to minimize latency.
-                nextFrame = d->frameQueue.takeLast();
-                d->frameQueue.clear();
+                // Preserve encoded H.264 P-frame ordering (FIFO); coalesce only raw unencoded snapshots.
+                if (d->frameQueue.front().raw.isNull()) {
+                    nextFrame = d->frameQueue.takeFirst();
+                } else {
+                    nextFrame = d->frameQueue.takeLast();
+                    d->frameQueue.clear();
+                }
             }
             if (nextFrame.size.isEmpty()) {
                 continue;
@@ -1053,6 +1060,7 @@ void VideoStream::close()
     {
         std::lock_guard lock(d->frameQueueMutex);
         d->frameQueue.clear();
+        d->lastRawFrame = {};
     }
 
     d->gfxContext->Close(d->gfxContext.get());
@@ -1074,6 +1082,7 @@ void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
     // Discard only unencoded snapshots. Encoded P-frames depend on prior frames.
     if (!frame.raw.isNull()) {
         d->frameQueue.clear();
+        d->lastRawFrame = frame;
     }
     d->frameQueue.append(frame);
     d->frameReady.notify_one();
@@ -1100,12 +1109,18 @@ void VideoStream::requestRefresh()
 {
     d->pendingReset = true;
     {
-        std::lock_guard lock(d->pendingFramesMutex);
-        d->pendingFrames.clear();
-        d->frameDelay = 0;
-        d->ackSuspended = false;
+        std::lock_guard qlock(d->frameQueueMutex);
+        {
+            std::lock_guard plock(d->pendingFramesMutex);
+            d->pendingFrames.clear();
+            d->frameDelay = 0;
+            d->ackSuspended = false;
+        }
+        if (d->frameQueue.isEmpty() && !d->lastRawFrame.raw.isNull()) {
+            d->frameQueue.append(d->lastRawFrame);
+        }
+        d->frameReady.notify_one();
     }
-    d->frameReady.notify_one();
 }
 
 void VideoStream::setEnabled(bool enabled)
@@ -1144,25 +1159,29 @@ uint32_t VideoStream::onCapsAdvertise(const RDPGFX_CAPS_ADVERTISE_PDU *capsAdver
         d->capsConfirmed = false;
         d->pendingReset = true;
         d->surface = Surface{};
-        d->frameDelay = 0;
+        d->splitActive = false;
+        d->splitRects.clear();
+        d->splitSurfaces = {};
+        d->encoderSize = {};
+        d->prevProgressiveImage = {};
+        d->ackSuspended = false;
+        std::lock_guard qlock(d->frameQueueMutex);
         {
-            std::lock_guard lock(d->pendingFramesMutex);
+            std::lock_guard plock(d->pendingFramesMutex);
             d->pendingFrames.clear();
+            d->frameDelay = 0;
         }
-        {
-            std::lock_guard lock(d->frameQueueMutex);
-            d->frameQueue.clear();
-        }
+        d->frameQueue.clear();
     }
 
-    const auto *capsSets = capsAdvertise->capsSets;
-    const auto count = capsAdvertise->capsSetCount;
+    const auto *capsSets = capsAdvertise ? capsAdvertise->capsSets : nullptr;
+    const uint32_t count = (capsAdvertise && capsSets) ? capsAdvertise->capsSetCount : 0;
 
     std::vector<RdpCapsInformation> capsInformation;
     capsInformation.reserve(count);
 
     qCDebug(KRDP) << "Received caps:";
-    for (int i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < count; ++i) {
         const RdpCapsInformation caps = capsFromSet(capsSets[i]);
 
         qCInfo(KRDP) << "  cap" << capVersionToString(caps.version)
@@ -1210,24 +1229,27 @@ uint32_t VideoStream::onFrameAcknowledge(const RDPGFX_FRAME_ACKNOWLEDGE_PDU *fra
     const uint32_t id = frameAcknowledge->frameId;
 
     {
-        std::lock_guard lock(d->pendingFramesMutex);
-        // Cumulative cleanup: Android clients batch ACKs under SUSPEND_FRAME_ACKNOWLEDGEMENT,
-        // so acknowledging frame N implies all earlier frames (<= N) are no longer pending.
-        for (auto it = d->pendingFrames.begin(); it != d->pendingFrames.end();) {
-            if (int32_t(id - *it) >= 0) {
-                it = d->pendingFrames.erase(it);
-            } else {
-                ++it;
+        std::lock_guard qlock(d->frameQueueMutex);
+        {
+            std::lock_guard plock(d->pendingFramesMutex);
+            // Cumulative cleanup: Android clients batch ACKs under SUSPEND_FRAME_ACKNOWLEDGEMENT,
+            // so acknowledging frame N implies all earlier frames (<= N) are no longer pending.
+            for (auto it = d->pendingFrames.begin(); it != d->pendingFrames.end();) {
+                if (int32_t(id - *it) >= 0) {
+                    it = d->pendingFrames.erase(it);
+                } else {
+                    ++it;
+                }
             }
+            const bool suspended = (frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT);
+            d->ackSuspended = suspended;
+            if (suspended) {
+                d->pendingFrames.clear();
+            }
+            d->frameDelay = int(d->pendingFrames.size());
         }
-        const bool suspended = (frameAcknowledge->queueDepth == SUSPEND_FRAME_ACKNOWLEDGEMENT);
-        d->ackSuspended = suspended;
-        if (suspended) {
-            d->pendingFrames.clear();
-        }
-        d->frameDelay = int(d->pendingFrames.size());
+        d->frameReady.notify_one();
     }
-    d->frameReady.notify_one();
 
     return CHANNEL_RC_OK;
 }
@@ -1282,6 +1304,12 @@ bool VideoStream::performReset(const VideoFrame &frame)
         return false;
     }
 
+    // ResetGraphics invalidates all prior client surfaces immediately.
+    d->splitActive = false;
+    d->splitRects.clear();
+    d->splitSurfaces = {};
+    d->surface = Surface{};
+
     if (canSplitDualH264(frame, d->useProgressive)) {
         for (int i = 0; i < 2; ++i) {
             const QRect r = frame.screens[i];
@@ -1327,7 +1355,10 @@ void VideoStream::sendFrame(const VideoFrame &incoming)
     if (!hasTargetFrameRateEnv(envRate) && frame.refreshRate >= 30 && frame.refreshRate <= 240 && frame.refreshRate != d->maxFrameRate) {
         qCInfo(KRDP) << "Adaptive target FPS updated from captured outputs:" << d->maxFrameRate << "->" << frame.refreshRate;
         d->maxFrameRate = frame.refreshRate;
-        d->pacing.setMaxRate(d->maxFrameRate);
+        {
+            std::lock_guard plock(d->pacingMutex);
+            d->pacing.setMaxRate(d->maxFrameRate);
+        }
         d->requestedFrameRate = d->maxFrameRate;
     }
     bool reset = d->pendingReset.exchange(false);
@@ -1380,7 +1411,11 @@ void VideoStream::updateRequestedFrameRate()
         std::lock_guard lock(d->frameQueueMutex);
         queued = int(d->frameQueue.size());
     }
-    const int frameRate = d->pacing.sample(FramePacing::Clock::now(), rtt, d->frameDelay.load(), queued);
+    int frameRate;
+    {
+        std::lock_guard plock(d->pacingMutex);
+        frameRate = d->pacing.sample(FramePacing::Clock::now(), rtt, d->frameDelay.load(), queued);
+    }
     if (frameRate != d->requestedFrameRate) {
         d->requestedFrameRate = frameRate;
         Q_EMIT requestedFrameRateChanged();

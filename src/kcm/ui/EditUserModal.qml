@@ -31,6 +31,7 @@ Kirigami.Dialog {
     onAboutToShow: {
         passwordChanged = false;
         usernameChanged = false;
+        usernameAlreadyExistsError = false;
         usernameField.text = oldUsername;
         passwordField.text = "";
         kcm.readPasswordFromWallet(oldUsername);
@@ -56,7 +57,7 @@ Kirigami.Dialog {
     }
 
     footer: QQC2.DialogButtonBox {
-        standardButtons: saveButton | QQC2.DialogButtonBox.Cancel
+        standardButtons: QQC2.DialogButtonBox.Cancel
         onAccepted: {
             editUserModal.saveUser();
         }

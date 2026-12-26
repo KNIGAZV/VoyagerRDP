@@ -4,6 +4,7 @@
 
 #include "Cursor.h"
 
+#include <algorithm>
 #include <QHash>
 
 #include <freerdp/freerdp.h>
@@ -16,6 +17,9 @@ using namespace KRdp;
 static QByteArray createXorMask(const QImage &image)
 {
     auto converted = image.convertToFormat(QImage::Format_ARGB32);
+    if (converted.isNull()) {
+        return {};
+    }
     converted.mirror(false, true);
     converted.rgbSwap();
     return QByteArray(reinterpret_cast<char *>(converted.bits()), converted.sizeInBytes());
@@ -77,6 +81,10 @@ void Cursor::update(const Cursor::CursorUpdate &update)
     }
 
     auto image = update.image;
+    if (image.width() <= 0 || image.height() <= 0) {
+        return;
+    }
+
     // RDP cannot handle cursor images larger than 384x384 px. If we get such an
     // image, discard it and use the system default cursor instead.
     if (image.width() > 384 || image.height() > 384) {
@@ -84,50 +92,68 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         return;
     }
 
-    // Show a bitmap image for the cursor.
-    setCursorType(CursorType::Image);
-
     auto *updatePointer = context->update ? context->update->pointer : nullptr;
     if (!updatePointer) {
         return;
     }
 
-    const auto now = std::chrono::steady_clock::now();
+    const bool isLarge = !(image.width() < 96 && image.height() < 96);
+    if (isLarge && freerdp_settings_get_uint32(context->settings, FreeRDP_LargePointerFlag) == 0) {
+        setCursorType(CursorType::SystemDefault);
+        return;
+    }
 
-    // If we're already showing it, simply update the last used timestamp and
-    // do nothing else.
-    if (d->lastUsedCursorId) {
-        auto lastUsed = d->cursorCache.find(*d->lastUsedCursorId);
-        if (lastUsed != d->cursorCache.end() && *lastUsed == update) {
-            lastUsed->lastUsed = now;
+    // Show a bitmap image for the cursor.
+    setCursorType(CursorType::Image);
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto cacheLimit = freerdp_settings_get_uint32(context->settings, FreeRDP_PointerCacheSize);
+
+    if (cacheLimit > 0) {
+        // If we're already showing it, simply update the last used timestamp and
+        // do nothing else.
+        if (d->lastUsedCursorId) {
+            auto lastUsed = d->cursorCache.find(*d->lastUsedCursorId);
+            if (lastUsed != d->cursorCache.end() && *lastUsed == update) {
+                lastUsed->lastUsed = now;
+                return;
+            }
+        }
+
+        // Cursor images are cached. Check to see if the newly requested cursor is
+        // already in the cache, and if so, mark that as the current cursor.
+        auto itr = std::find_if(d->cursorCache.begin(), d->cursorCache.end(), [&update](const CursorUpdate &cached) {
+            return update == cached;
+        });
+        if (itr != d->cursorCache.end()) {
+            if (!updatePointer->PointerCached) {
+                return;
+            }
+            POINTER_CACHED_UPDATE pointerCachedUpdate{};
+            pointerCachedUpdate.cacheIndex = itr->cacheId;
+            if (updatePointer->PointerCached(context, &pointerCachedUpdate)) {
+                d->lastUsedCursorId = itr->cacheId;
+                itr->lastUsed = now;
+            }
             return;
         }
     }
 
-    // Cursor images are cached. Check to see if the newly requested cursor is
-    // already in the cache, and if so, mark that as the current cursor.
-    auto itr = std::find_if(d->cursorCache.begin(), d->cursorCache.end(), [&update](const CursorUpdate &cached) {
-        return update == cached;
-    });
-    if (itr != d->cursorCache.end()) {
-        d->lastUsedCursorId = itr->cacheId;
-        itr->lastUsed = now;
-        POINTER_CACHED_UPDATE pointerCachedUpdate{};
-        pointerCachedUpdate.cacheIndex = itr->cacheId;
-        updatePointer->PointerCached(context, &pointerCachedUpdate);
+    auto xorMask = createXorMask(image);
+    if (xorMask.isEmpty()) {
         return;
     }
 
     // We have a completely new cursor, let's add the required metadata for the
     // cache.
     CursorUpdate newCursor;
-    newCursor.hotspot = update.hotspot;
-    newCursor.image = update.image;
-    newCursor.cacheId = static_cast<uint32_t>(d->cursorCache.size());
+    newCursor.hotspot = QPoint(std::clamp(update.hotspot.x(), 0, image.width() - 1),
+                               std::clamp(update.hotspot.y(), 0, image.height() - 1));
+    newCursor.image = image;
+    newCursor.cacheId = (cacheLimit > 0) ? static_cast<uint32_t>(d->cursorCache.size()) : 0u;
     newCursor.lastUsed = now;
 
     // Evict least recently used cursor from the cache if it has grown too large.
-    const auto cacheLimit = freerdp_settings_get_uint32(context->settings, FreeRDP_PointerCacheSize);
     if (cacheLimit > 0 && static_cast<uint32_t>(d->cursorCache.size()) >= cacheLimit) {
         auto lru = std::min_element(d->cursorCache.cbegin(), d->cursorCache.cend(), [](const CursorUpdate &first, const CursorUpdate &second) {
             return first.lastUsed < second.lastUsed;
@@ -136,44 +162,55 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         d->cursorCache.erase(lru);
     }
 
-    if (update.image.width() < 96 && update.image.height() < 96) {
+    BOOL sent = FALSE;
+    if (!isLarge) {
+        if (!updatePointer->PointerNew) {
+            return;
+        }
         POINTER_NEW_UPDATE pointerNewUpdate{};
         pointerNewUpdate.xorBpp = 32;
         auto &colorUpdate = pointerNewUpdate.colorPtrAttr;
         colorUpdate.cacheIndex = newCursor.cacheId;
-        colorUpdate.hotSpotX = newCursor.hotspot.x();
-        colorUpdate.hotSpotY = newCursor.hotspot.y();
-        colorUpdate.width = newCursor.image.width();
-        colorUpdate.height = newCursor.image.height();
+        colorUpdate.hotSpotX = static_cast<uint16_t>(newCursor.hotspot.x());
+        colorUpdate.hotSpotY = static_cast<uint16_t>(newCursor.hotspot.y());
+        colorUpdate.width = static_cast<uint16_t>(newCursor.image.width());
+        colorUpdate.height = static_cast<uint16_t>(newCursor.image.height());
         colorUpdate.lengthAndMask = 0;
         colorUpdate.andMaskData = nullptr;
-        auto xorMask = createXorMask(newCursor.image);
-        colorUpdate.lengthXorMask = xorMask.size();
+        colorUpdate.lengthXorMask = static_cast<uint32_t>(xorMask.size());
         colorUpdate.xorMaskData = reinterpret_cast<BYTE *>(xorMask.data());
-        updatePointer->PointerNew(context, &pointerNewUpdate);
+        sent = updatePointer->PointerNew(context, &pointerNewUpdate);
     } else {
+        if (!updatePointer->PointerLarge) {
+            setCursorType(CursorType::SystemDefault);
+            return;
+        }
         POINTER_LARGE_UPDATE pointerLargeUpdate{};
         pointerLargeUpdate.xorBpp = 32;
         pointerLargeUpdate.cacheIndex = newCursor.cacheId;
-        pointerLargeUpdate.hotSpotX = newCursor.hotspot.x();
-        pointerLargeUpdate.hotSpotY = newCursor.hotspot.y();
-        pointerLargeUpdate.width = newCursor.image.width();
-        pointerLargeUpdate.height = newCursor.image.height();
+        pointerLargeUpdate.hotSpotX = static_cast<uint16_t>(newCursor.hotspot.x());
+        pointerLargeUpdate.hotSpotY = static_cast<uint16_t>(newCursor.hotspot.y());
+        pointerLargeUpdate.width = static_cast<uint16_t>(newCursor.image.width());
+        pointerLargeUpdate.height = static_cast<uint16_t>(newCursor.image.height());
         pointerLargeUpdate.lengthAndMask = 0;
         pointerLargeUpdate.andMaskData = nullptr;
-        auto xorMask = createXorMask(newCursor.image);
-        pointerLargeUpdate.lengthXorMask = xorMask.size();
+        pointerLargeUpdate.lengthXorMask = static_cast<uint32_t>(xorMask.size());
         pointerLargeUpdate.xorMaskData = reinterpret_cast<BYTE *>(xorMask.data());
-        updatePointer->PointerLarge(context, &pointerLargeUpdate);
+        sent = updatePointer->PointerLarge(context, &pointerLargeUpdate);
     }
 
-    POINTER_CACHED_UPDATE pointerCachedUpdate{};
-    pointerCachedUpdate.cacheIndex = newCursor.cacheId;
-    updatePointer->PointerCached(context, &pointerCachedUpdate);
+    if (!sent) {
+        return;
+    }
 
-    // Actually insert the new cursor into the cache.
-    d->cursorCache.insert(newCursor.cacheId, newCursor);
-    d->lastUsedCursorId = newCursor.cacheId;
+    if (cacheLimit > 0 && updatePointer->PointerCached) {
+        POINTER_CACHED_UPDATE pointerCachedUpdate{};
+        pointerCachedUpdate.cacheIndex = newCursor.cacheId;
+        if (updatePointer->PointerCached(context, &pointerCachedUpdate)) {
+            d->cursorCache.insert(newCursor.cacheId, newCursor);
+            d->lastUsedCursorId = newCursor.cacheId;
+        }
+    }
 }
 
 void Cursor::setCursorType(Cursor::CursorType type)
@@ -188,7 +225,7 @@ void Cursor::setCursorType(Cursor::CursorType type)
         d->lastUsedCursorId.reset();
         auto *context = d->session->rdpPeerContext();
         auto *updatePointer = context && context->update ? context->update->pointer : nullptr;
-        if (!updatePointer) {
+        if (!updatePointer || !updatePointer->PointerSystem) {
             return;
         }
         POINTER_SYSTEM_UPDATE pointerSystemUpdate{};

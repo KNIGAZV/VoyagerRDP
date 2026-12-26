@@ -41,7 +41,9 @@ int main(int argc, char **argv)
             if (c->state() != KRdp::RdpConnection::State::Streaming) {
                 return;
             }
-            c->videoStream()->queueFrame(f);
+            if (auto *vs = c->videoStream()) {
+                vs->queueFrame(f);
+            }
             auto *audio = c->audioStream();
             if (!audio || !audio->isActive()) {
                 return;
@@ -57,8 +59,6 @@ int main(int argc, char **argv)
                     pcm[i * fmt.nChannels + ch] = sample;
                 }
             }
-            static uint16_t ts = 0;
-            ts = static_cast<uint16_t>(ts + 20);
             audio->enqueuePcmFrames(pcm.data(), nframes);
             if (!*logged && audio->bytesSent() >= 16000) {
                 *logged = true;

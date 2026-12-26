@@ -46,7 +46,7 @@ QVariant UsersModel::data(const QModelIndex &index, int role) const
 
 bool UsersModel::setData(const QModelIndex &index, const QVariant &value, int role)
 {
-    if (index.row() != 0) {
+    if (!index.isValid() || index.row() != 0) {
         Q_ASSERT(false);
         return false;
     }

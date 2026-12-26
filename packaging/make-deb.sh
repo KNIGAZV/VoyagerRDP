@@ -91,6 +91,12 @@ LIBKRDP_REAL="$(find "$ROOT/usr/lib/voyagerrdp" -maxdepth 1 -type f -name 'libKR
 AVCODEC_NUM="$(readelf -d "$LIBKRDP_REAL" | sed -n 's/.*Shared library: \[libavcodec\.so\.\([0-9]*\)\].*/\1/p' | head -n1)"
 SWSCALE_NUM="$(readelf -d "$LIBKRDP_REAL" | sed -n 's/.*Shared library: \[libswscale\.so\.\([0-9]*\)\].*/\1/p' | head -n1)"
 AVUTIL_NUM="$(readelf -d "$LIBKRDP_REAL" | sed -n 's/.*Shared library: \[libavutil\.so\.\([0-9]*\)\].*/\1/p' | head -n1)"
+for var in AVCODEC_NUM SWSCALE_NUM AVUTIL_NUM; do
+  if ! [[ "${!var}" =~ ^[0-9]+$ ]]; then
+    echo "Error: failed to determine numeric ${var} from ${LIBKRDP_REAL} (got '${!var}')" >&2
+    exit 1
+  fi
+done
 
 INSTALLED_KB="$(du -sk "$ROOT/usr" | awk '{print $1}')"
 

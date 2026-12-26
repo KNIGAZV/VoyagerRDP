@@ -14,7 +14,7 @@ auto-capitalize the first letter can still log in.
 Includes a pure-Python RFC 1320 MD4 fallback so it works on OpenSSL 3 systems
 without legacy providers or winpr-hash installed.
 """
-import getpass, hashlib, os, shutil, struct, subprocess, sys
+import getpass, hashlib, os, struct, sys, tempfile
 from pathlib import Path
 
 def _rotl32(x: int, n: int) -> int:
@@ -76,15 +76,15 @@ def nt_hash(pw: str) -> str:
 
 def _write_private(path: Path, content: str) -> None:
     """Atomically write *content* to *path* with mode 0600 via a temp file."""
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    tmp = Path(tmp_name)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
-    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 def main() -> None:
@@ -97,8 +97,10 @@ def main() -> None:
     user = args[0] if len(args) > 0 else os.environ.get("USER", "")
     if not user:
         sys.exit("Could not determine username; pass it as the first argument.")
+    if any(ch == ":" or ch in "\r\n" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in user):
+        sys.exit("Invalid username: must not contain ':', whitespace, or control characters.")
     out = Path(args[1]) if len(args) > 1 else Path.home() / ".local/share/krdp/sam.db"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     if read_stdin:
         pw1 = sys.stdin.readline().rstrip("\r\n")
@@ -113,16 +115,7 @@ def main() -> None:
             sys.exit("Passwords do not match.")
 
     variants = list(dict.fromkeys([user, user.lower(), user.capitalize(), user.upper()]))
-    winpr_hash = shutil.which("winpr-hash")
-    nt = ""
-    if winpr_hash:
-        r = subprocess.run([winpr_hash, "-p", pw1, "-f", "sam", "-u", user], capture_output=True, text=True)
-        if r.returncode == 0 and ":" in r.stdout:
-            parts = r.stdout.strip().splitlines()[-1].split(":")
-            if len(parts) > 3 and len(parts[3]) == 32:
-                nt = parts[3].upper()
-    if not nt:
-        nt = nt_hash(pw1)
+    nt = nt_hash(pw1)
 
     lines = [f"{u}:::{nt}:::\n" for u in variants]
     _write_private(out, "".join(lines))

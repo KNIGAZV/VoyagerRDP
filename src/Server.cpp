@@ -4,15 +4,19 @@
 
 #include "Server.h"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <system_error>
 #include <vector>
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <QCoreApplication>
+#include <QPointer>
 
 #include <freerdp/channels/channels.h>
 #include <freerdp/freerdp.h>
@@ -27,6 +31,7 @@ using namespace KRdp;
 class KRDP_NO_EXPORT Server::Private
 {
 public:
+    mutable std::mutex sessionsMutex;
     std::vector<std::unique_ptr<RdpConnection>> sessions;
     rdp_settings *settings = nullptr;
 
@@ -56,7 +61,9 @@ Server::~Server()
 
 bool Server::start()
 {
-    if (!std::filesystem::exists(d->tlsCertificate) || !std::filesystem::exists(d->tlsCertificateKey)) {
+    std::error_code certEc;
+    std::error_code keyEc;
+    if (!std::filesystem::exists(d->tlsCertificate, certEc) || certEc || !std::filesystem::exists(d->tlsCertificateKey, keyEc) || keyEc) {
         qCCritical(KRDP).nospace() << "A valid TLS certificate (" << QString::fromStdString(d->tlsCertificate.filename().string()) << ") and key ("
                                    << QString::fromStdString(d->tlsCertificateKey.filename().string()) << ") is required for the server to run!";
         return false;
@@ -85,6 +92,18 @@ bool Server::start()
 void Server::stop()
 {
     close();
+
+    std::vector<std::unique_ptr<RdpConnection>> sessionsToClose;
+    {
+        std::lock_guard lock(d->sessionsMutex);
+        sessionsToClose.swap(d->sessions);
+    }
+    for (auto &session : sessionsToClose) {
+        if (session) {
+            session->close();
+        }
+    }
+    sessionsToClose.clear();
 
     if (d->settings) {
         freerdp_settings_free(d->settings);
@@ -178,6 +197,21 @@ void Server::setTlsCertificateKey(const std::filesystem::path &newTlsCertificate
 
 void Server::incomingConnection(qintptr handle)
 {
+    int maxConnections = 16;
+    bool ok = false;
+    const int envMax = qEnvironmentVariableIntValue("KRDP_MAX_CONNECTIONS", &ok);
+    if (ok && envMax > 0) {
+        maxConnections = envMax;
+    }
+    {
+        std::lock_guard lock(d->sessionsMutex);
+        if (static_cast<int>(d->sessions.size()) >= maxConnections) {
+            qCWarning(KRDP) << "Connection limit reached (" << maxConnections << "), rejecting incoming socket";
+            ::close(int(handle));
+            return;
+        }
+    }
+
     int one = 1;
     int keepIdle = 15, keepIntvl = 5, keepCnt = 3;
     setsockopt(int(handle), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -193,24 +227,54 @@ void Server::incomingConnection(qintptr handle)
     // while it is still on the stack.
     connect(sessionPtr, &RdpConnection::stateChanged, this, [this, sessionPtr](RdpConnection::State state) {
         if (state == RdpConnection::State::Closed) {
-            auto itr = std::find_if(d->sessions.begin(), d->sessions.end(), [sessionPtr](auto &session) {
-                return session.get() == sessionPtr;
-            });
-            if (itr != d->sessions.end()) {
-                (*itr)->close();
-                d->sessions.erase(itr);
+            std::unique_ptr<RdpConnection> removed;
+            {
+                std::lock_guard lock(d->sessionsMutex);
+                auto itr = std::find_if(d->sessions.begin(), d->sessions.end(), [sessionPtr](auto &session) {
+                    return session.get() == sessionPtr;
+                });
+                if (itr != d->sessions.end()) {
+                    removed = std::move(*itr);
+                    d->sessions.erase(itr);
+                }
+            }
+            if (removed) {
+                removed->close();
             }
         }
     }, Qt::QueuedConnection);
-    d->sessions.push_back(std::move(session));
+    {
+        std::lock_guard lock(d->sessionsMutex);
+        d->sessions.push_back(std::move(session));
+    }
     Q_EMIT newConnectionCreated(sessionPtr);
+}
+
+bool Server::hasActiveSession(const RdpConnection *exclude) const
+{
+    std::lock_guard lock(d->sessionsMutex);
+    for (const auto &session : d->sessions) {
+        if (session && session.get() != exclude && session->isAuthenticated() && session->state() != RdpConnection::State::Closed) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Server::disconnectOtherSessions(RdpConnection *keep)
 {
+    std::vector<QPointer<RdpConnection>> targets;
+    {
+        std::lock_guard lock(d->sessionsMutex);
+        for (auto &session : d->sessions) {
+            if (session && session.get() != keep && session->state() != RdpConnection::State::Closed) {
+                targets.emplace_back(session.get());
+            }
+        }
+    }
     int kicked = 0;
-    for (auto &session : d->sessions) {
-        if (session && session.get() != keep && session->state() != RdpConnection::State::Closed) {
+    for (const auto &session : targets) {
+        if (session && session->state() != RdpConnection::State::Closed) {
             session->close(RdpConnection::CloseReason::ReplacedByNewConnection);
             ++kicked;
         }

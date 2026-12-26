@@ -30,8 +30,8 @@ int main(int argc, char **argv) {
             if (c->state() != KRdp::RdpConnection::State::Streaming) return;
             canvas.fill(QColor(28, 32, 38));
             QPainter p(&canvas);
-            // Left DP-1 (0,0 1969x1108): RED header + moving window + text
-            p.fillRect(0, 0, 1969, 120, QColor(200, 30, 30));
+            // Left DP-1 (0,0 1970x1108): RED header + moving window + text
+            p.fillRect(0, 0, 1970, 120, QColor(200, 30, 30));
             const int wx = 80 + (tick * 24) % 1200;
             p.fillRect(wx, 180, 620, 420, QColor(245, 245, 248));
             p.setPen(QColor(20, 20, 25));
@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
 
             KRdp::VideoFrame f{};
             f.size = canvas.size();
-            f.screens = {QRect(0, 0, 1969, 1108), QRect(1970, 0, 1920, 1080)};
+            f.screens = {QRect(0, 0, 1970, 1108), QRect(1970, 0, 1920, 1080)};
             f.raw = canvas.copy();
             c->videoStream()->queueFrame(f);
             ++tick;

@@ -109,6 +109,12 @@ public:
     void setTlsCertificateKey(const std::filesystem::path &newTlsCertificateKey);
 
     /**
+     * Returns true if at least one authenticated, non-closed session is active
+     * (optionally excluding a specific connection).
+     */
+    bool hasActiveSession(const RdpConnection *exclude = nullptr) const;
+
+    /**
      * Emitted whenever a new connection is started.
      *
      * \param connection The new connection that was just started.

@@ -46,6 +46,5 @@ public:
 private:
     KRDPServerSettings *m_settings;
     KUser m_currentUser;
-public:
 };
 

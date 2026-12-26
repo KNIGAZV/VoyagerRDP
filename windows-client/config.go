@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -36,10 +37,38 @@ func defaultConfig() Config {
 	}
 }
 
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidPort(p string) bool {
+	if p == "" {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
+}
+
 func configPath() string {
 	base := os.Getenv("APPDATA")
 	if base == "" {
-		base, _ = os.UserConfigDir()
+		if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+			base = dir
+		} else if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			base = home
+		} else {
+			base = "."
+		}
 	}
 	return filepath.Join(base, "VoyagerRDP", "config.json")
 }
@@ -67,20 +96,40 @@ func saveConfig(cfg Config) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func splitHostPort(addr string) (host string, port string, cleanAddr string) {
 	a := strings.TrimSpace(addr)
-	if a == "" {
+	if a == "" || hasControlChars(a) {
 		return "", "", ""
 	}
 	if h, p, err := net.SplitHostPort(a); err == nil {
+		h = strings.TrimSpace(h)
+		p = strings.TrimSpace(p)
+		if h == "" || hasControlChars(h) || !isValidPort(p) {
+			return "", "", ""
+		}
 		return h, p, net.JoinHostPort(h, p)
+	}
+	// Bare bracketed IPv6 literal, e.g. [::1]
+	if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
+		h := strings.TrimSpace(a[1 : len(a)-1])
+		if h == "" || hasControlChars(h) {
+			return "", "", ""
+		}
+		return h, "3389", net.JoinHostPort(h, "3389")
 	}
 	// IPv6 literal without port or plain hostname/IPv4
 	if strings.Contains(a, ":") && !strings.HasPrefix(a, "[") {
 		return a, "3389", net.JoinHostPort(a, "3389")
+	}
+	if strings.ContainsAny(a, "[]") {
+		return "", "", ""
 	}
 	return a, "3389", a
 }
@@ -99,6 +148,14 @@ func buildRDP(cfg Config, addr string) string {
 	audioMode := 2 // do not play
 	if cfg.Audio {
 		audioMode = 0 // bring to this computer
+	}
+	cleanAddr := strings.TrimSpace(addr)
+	if hasControlChars(cleanAddr) {
+		cleanAddr = ""
+	}
+	cleanUser := strings.TrimSpace(cfg.Username)
+	if hasControlChars(cleanUser) {
+		cleanUser = ""
 	}
 	lines := []string{
 		fmt.Sprintf("screen mode id:i:%d", screenMode),
@@ -123,8 +180,8 @@ func buildRDP(cfg Config, addr string) string {
 		"disable menu anims:i:0",
 		"disable themes:i:0",
 		"bitmapcachepersistenable:i:1",
-		fmt.Sprintf("full address:s:%s", addr),
-		fmt.Sprintf("username:s:%s", strings.TrimSpace(cfg.Username)),
+		fmt.Sprintf("full address:s:%s", cleanAddr),
+		fmt.Sprintf("username:s:%s", cleanUser),
 		fmt.Sprintf("audiomode:i:%d", audioMode),
 		fmt.Sprintf("redirectclipboard:i:%d", b(cfg.Clipboard)),
 		"redirectprinters:i:0",
@@ -132,7 +189,7 @@ func buildRDP(cfg Config, addr string) string {
 		"redirectsmartcards:i:0",
 		"redirectposdevices:i:0",
 		"autoreconnection enabled:i:1",
-		"authentication level:i:0",
+		"authentication level:i:2",
 		"prompt for credentials:i:0",
 		"negotiate security layer:i:1",
 		"smart sizing:i:0",

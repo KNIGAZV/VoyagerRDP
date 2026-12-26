@@ -36,8 +36,9 @@ public:
         // links does not trigger false backoff.
         const int64_t rttMs = std::clamp<int64_t>(rtt.count(), 1, 250);
         const int inFlight = int((rttMs * maxRate + 999) / 1000);
-        const int backoffThreshold = std::max(4, inFlight + 2);
-        const int recoverThreshold = std::max(3, inFlight + 1);
+        const int minPending = std::clamp(maxRate / 15, 4, 12);
+        const int backoffThreshold = std::max(minPending, inFlight + 2);
+        const int recoverThreshold = std::max(std::max(3, minPending - 1), inFlight + 1);
         const int stepUp = std::max(5, maxRate / 12);
 
         if (queued >= 3 || outstanding > backoffThreshold) {

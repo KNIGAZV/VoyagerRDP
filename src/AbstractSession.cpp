@@ -210,7 +210,7 @@ void AbstractSession::setStarted(bool s)
 void AbstractSession::requestStreamingEnable(QObject *requester)
 {
     d->enableRequests.insert(requester);
-    connect(requester, &QObject::destroyed, this, &AbstractSession::requestStreamingDisable);
+    connect(requester, &QObject::destroyed, this, &AbstractSession::requestStreamingDisable, Qt::UniqueConnection);
     setStreamingEnabled(true);
 }
 

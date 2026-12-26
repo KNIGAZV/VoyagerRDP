@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+%global __provides_exclude_from ^%{_libdir}/voyagerrdp/.*$
 Name:           voyagerrdp
 Version:        6.6.4
 Release:        1%{?dist}

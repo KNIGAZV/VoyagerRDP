@@ -4,12 +4,14 @@
 package main
 
 import (
+	"encoding/binary"
 	"syscall"
 	"unsafe"
 )
 
 const (
 	credTypeGeneric         = 1
+	credPersistSession      = 1
 	credPersistLocalMachine = 2
 )
 
@@ -40,7 +42,7 @@ func credTarget(host string) string {
 	return "TERMSRV/" + host
 }
 
-func credSave(host, user, pass string) error {
+func credSave(host, user, pass string, persist uint32) error {
 	targetPtr, err := syscall.UTF16PtrFromString(credTarget(host))
 	if err != nil {
 		return err
@@ -53,6 +55,7 @@ func credSave(host, user, pass string) error {
 	if err != nil {
 		return err
 	}
+	defer clear(passUTF16)
 	// Strip trailing null terminator for CredentialBlob (UTF-16LE bytes).
 	if len(passUTF16) > 0 {
 		passUTF16 = passUTF16[:len(passUTF16)-1]
@@ -68,7 +71,7 @@ func credSave(host, user, pass string) error {
 		TargetName:         targetPtr,
 		CredentialBlobSize: blobSize,
 		CredentialBlob:     blobPtr,
-		Persist:            credPersistLocalMachine,
+		Persist:            persist,
 		UserName:           userPtr,
 	}
 	r, _, callErr := pCredWriteW.Call(uintptr(unsafe.Pointer(&c)), 0)
@@ -92,10 +95,15 @@ func credLoad(host string) (user string, pass string, ok bool) {
 	if out.UserName != nil {
 		user = utf16PtrToString(out.UserName)
 	}
-	if out.CredentialBlob != nil && out.CredentialBlobSize >= 2 {
-		n := int(out.CredentialBlobSize / 2)
-		raw := unsafe.Slice((*uint16)(unsafe.Pointer(out.CredentialBlob)), n)
-		pass = syscall.UTF16ToString(raw)
+	if out.CredentialBlob != nil && out.CredentialBlobSize >= 2 && out.CredentialBlobSize%2 == 0 {
+		nBytes := int(out.CredentialBlobSize)
+		rawBytes := unsafe.Slice(out.CredentialBlob, nBytes)
+		units := make([]uint16, nBytes/2)
+		for i := range units {
+			units[i] = binary.LittleEndian.Uint16(rawBytes[i*2 : i*2+2])
+		}
+		pass = syscall.UTF16ToString(units)
+		clear(units)
 	}
 	return user, pass, true
 }
@@ -113,11 +121,15 @@ func utf16PtrToString(p *uint16) string {
 	if p == nil {
 		return ""
 	}
-	s := unsafe.Slice(p, 512)
-	for i, v := range s {
+	const maxUnits = 512
+	units := make([]uint16, 0, 64)
+	base := unsafe.Pointer(p)
+	for i := 0; i < maxUnits; i++ {
+		v := *(*uint16)(unsafe.Add(base, i*2))
 		if v == 0 {
-			return syscall.UTF16ToString(s[:i])
+			break
 		}
+		units = append(units, v)
 	}
-	return syscall.UTF16ToString(s)
+	return syscall.UTF16ToString(units)
 }

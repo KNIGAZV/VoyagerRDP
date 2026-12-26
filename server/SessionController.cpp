@@ -3,10 +3,15 @@
 
 #include "SessionController.h"
 
+#include <algorithm>
+
 #include <QAction>
 #include <QCoreApplication>
+#include <QDBusConnection>
 #include <QDBusInterface>
+#include <QDBusReply>
 #include <QMenu>
+#include <QPointer>
 
 #include <KLocalizedString>
 
@@ -29,6 +34,30 @@ class SessionWrapper : public QObject
 {
     Q_OBJECT
 public:
+    static bool isSessionScreenLocked()
+    {
+        QDBusInterface ss(u"org.freedesktop.ScreenSaver"_s,
+                          u"/ScreenSaver"_s,
+                          u"org.freedesktop.ScreenSaver"_s,
+                          QDBusConnection::sessionBus());
+        if (!ss.isValid()) {
+            return true; // fail closed for lockscreen clipboard gate
+        }
+        const QDBusReply<bool> active = ss.call(u"GetActive"_s);
+        return !active.isValid() || active.value();
+    }
+
+    bool clipboardAllowed() const
+    {
+        if (!connection || !connection->isAuthenticated()) {
+            return false;
+        }
+        if (connection->isTlsLockscreenAuth() && isSessionScreenLocked()) {
+            return false;
+        }
+        return true;
+    }
+
     SessionWrapper(KRdp::RdpConnection *conn, std::unique_ptr<KRdp::AbstractSession> &&sess, KStatusNotifierItem *sni)
         : session(std::move(sess))
         , connection(conn)
@@ -37,12 +66,19 @@ public:
         connect(session.get(), &KRdp::AbstractSession::frameReceived, connection->videoStream(), &KRdp::VideoStream::queueFrame);
         connect(session.get(), &KRdp::AbstractSession::cursorUpdate, this, &SessionWrapper::onCursorUpdate);
         connect(session.get(), &KRdp::AbstractSession::error, this, &SessionWrapper::sessionError);
-        connect(session.get(), &KRdp::AbstractSession::clipboardDataChanged, connection->clipboard(), &KRdp::Clipboard::setServerData);
+        connect(session.get(), &KRdp::AbstractSession::clipboardDataChanged, this, [this](const QMimeData *data) {
+            if (clipboardAllowed()) {
+                connection->clipboard()->setServerData(data);
+            }
+        });
 
         connect(connection->videoStream(), &KRdp::VideoStream::enabledChanged, this, &SessionWrapper::onVideoStreamEnabledChanged);
         connect(connection->videoStream(), &KRdp::VideoStream::requestedFrameRateChanged, this, &SessionWrapper::onRequestedFrameRateChanged);
         connect(connection->inputHandler(), &KRdp::InputHandler::inputEvent, session.get(), &KRdp::AbstractSession::sendEvent);
-        connect(connection->clipboard(), &KRdp::Clipboard::clientDataChanged, session.get(), [clipboard = connection->clipboard(), this]() {
+        connect(connection->clipboard(), &KRdp::Clipboard::clientDataChanged, session.get(), [clipboard = QPointer<KRdp::Clipboard>(connection->clipboard()), this]() {
+            if (!clipboardAllowed() || !clipboard) {
+                return;
+            }
             session->setClipboardData(clipboard->getClipboard());
         });
 
@@ -63,6 +99,9 @@ public:
 
     void onVideoStreamEnabledChanged()
     {
+        if (!connection) {
+            return;
+        }
         if (connection->videoStream()->enabled()) {
             session->requestStreamingEnable(connection->videoStream());
         } else {
@@ -72,6 +111,9 @@ public:
 
     void onRequestedFrameRateChanged()
     {
+        if (!connection) {
+            return;
+        }
         session->setVideoFrameRate(connection->videoStream()->requestedFrameRate());
     }
 
@@ -135,7 +177,9 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
     } else {
         wrapper->session->setActiveStream(m_monitorIndex.value_or(-1));
     }
-    wrapper->session->setVideoQuality(m_quality.value());
+    if (m_quality.has_value()) {
+        wrapper->session->setVideoQuality(static_cast<quint8>(std::clamp(*m_quality, 0, 100)));
+    }
 
     connect(wrapper.get(), &SessionWrapper::connectionDestroyed, this, [this](SessionWrapper *wrapper) {
         m_wrappers.erase(std::remove_if(m_wrappers.begin(),
@@ -146,8 +190,10 @@ void SessionController::onNewConnection(KRdp::RdpConnection *newConnection)
                          m_wrappers.end());
     });
 
-    connect(wrapper.get(), &SessionWrapper::sessionError, this, [newConnection] {
-        newConnection->close(KRdp::RdpConnection::CloseReason::None);
+    connect(wrapper.get(), &SessionWrapper::sessionError, this, [conn = QPointer<KRdp::RdpConnection>(newConnection)] {
+        if (conn) {
+            conn->close(KRdp::RdpConnection::CloseReason::None);
+        }
     });
 
     m_wrappers.push_back(std::move(wrapper));

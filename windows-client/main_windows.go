@@ -139,6 +139,7 @@ var (
 	pSetDpiCtx         = user32.NewProc("SetProcessDpiAwarenessContext")
 	pGetSysColorBrush  = user32.NewProc("GetSysColorBrush")
 	pCreateFontW       = gdi32.NewProc("CreateFontW")
+	pDeleteObject      = gdi32.NewProc("DeleteObject")
 	pSetBkMode         = gdi32.NewProc("SetBkMode")
 )
 
@@ -244,7 +245,7 @@ func createCtrl(exStyle uint32, cls, text string, style uint32, x, y, w, h int32
 		uintptr(mainHwnd), uintptr(id), uintptr(hInst), 0,
 	)
 	ch := syscall.Handle(r)
-	if f != 0 {
+	if ch != 0 && f != 0 {
 		setFont(ch, f)
 	}
 	return ch
@@ -265,6 +266,15 @@ func getText(h syscall.Handle) string {
 	buf := make([]uint16, n+2)
 	pGetWindowTextW.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), n+1)
 	return syscall.UTF16ToString(buf)
+}
+
+func getTextAndClear(h syscall.Handle) string {
+	n, _, _ := pGetWindowTextLenW.Call(uintptr(h))
+	buf := make([]uint16, n+2)
+	pGetWindowTextW.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), n+1)
+	s := syscall.UTF16ToString(buf)
+	clear(buf)
+	return s
 }
 
 func setText(h syscall.Handle, s string) {
@@ -298,17 +308,24 @@ func readForm() (Config, string) {
 		RememberPass: getChecked(hRemember),
 		Fullscreen:   getChecked(hFull),
 		DynamicRes:   getChecked(hDynRes),
+		AutoConnect:  cfg.AutoConnect,
 	}
-	return c, getText(hPass)
+	return c, getTextAndClear(hPass)
 }
 
 func doSave() {
 	c, pass := readForm()
 	cfg = c
-	_ = saveConfig(c)
+	if err := saveConfig(c); err != nil {
+		msgBox(err.Error(), mbOK|mbIconErr)
+		return
+	}
 	if host, _, _ := splitHostPort(c.Address); host != "" {
 		if c.RememberPass && pass != "" {
-			_ = credSave(host, c.Username, pass)
+			if err := credSave(host, c.Username, pass, credPersistLocalMachine); err != nil {
+				msgBox(err.Error(), mbOK|mbIconErr)
+				return
+			}
 		} else if !c.RememberPass {
 			credDelete(host)
 		}
@@ -323,32 +340,66 @@ func doConnect() {
 		msgBox(txt.errAddr, mbOK|mbIconErr)
 		return
 	}
-	if c.Username == "" {
+	if c.Username == "" || hasControlChars(c.Username) {
 		msgBox(txt.errUser, mbOK|mbIconErr)
 		return
 	}
-	mstsc, err := exec.LookPath("mstsc.exe")
-	if err != nil {
-		winDir := os.Getenv("WINDIR")
-		if winDir == "" {
-			winDir = `C:\Windows`
-		}
-		cand := filepath.Join(winDir, "System32", "mstsc.exe")
-		if _, stErr := os.Stat(cand); stErr != nil {
+	var mstsc string
+	winDir := os.Getenv("WINDIR")
+	if winDir == "" {
+		winDir = `C:\Windows`
+	}
+	cand := filepath.Join(winDir, "System32", "mstsc.exe")
+	if _, stErr := os.Stat(cand); stErr == nil {
+		mstsc = cand
+	} else {
+		var err error
+		mstsc, err = exec.LookPath("mstsc.exe")
+		if err != nil {
 			msgBox(txt.errMstsc, mbOK|mbIconErr)
 			return
 		}
-		mstsc = cand
 	}
 
 	cfg = c
-	_ = saveConfig(c)
+	if err := saveConfig(c); err != nil {
+		msgBox(err.Error(), mbOK|mbIconErr)
+		return
+	}
+	savedTransient := false
 	if pass != "" {
-		_ = credSave(host, c.Username, pass)
+		persist := uint32(credPersistSession)
+		if c.RememberPass {
+			persist = credPersistLocalMachine
+		} else {
+			savedTransient = true
+		}
+		if err := credSave(host, c.Username, pass, persist); err != nil {
+			msgBox(err.Error(), mbOK|mbIconErr)
+			return
+		}
 	}
 
-	rdpFile := filepath.Join(os.TempDir(), "voyagerrdp-session.rdp")
-	if err := os.WriteFile(rdpFile, []byte(buildRDP(c, cleanAddr)), 0o600); err != nil {
+	f, err := os.CreateTemp("", "voyagerrdp-*.rdp")
+	if err != nil {
+		msgBox(err.Error(), mbOK|mbIconErr)
+		return
+	}
+	rdpFile := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(rdpFile)
+		msgBox(err.Error(), mbOK|mbIconErr)
+		return
+	}
+	if _, err := f.WriteString(buildRDP(c, cleanAddr)); err != nil {
+		_ = f.Close()
+		_ = os.Remove(rdpFile)
+		msgBox(err.Error(), mbOK|mbIconErr)
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(rdpFile)
 		msgBox(err.Error(), mbOK|mbIconErr)
 		return
 	}
@@ -357,16 +408,18 @@ func doConnect() {
 	cmd := exec.Command(mstsc, rdpFile)
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(rdpFile)
+		if savedTransient {
+			credDelete(host)
+		}
 		msgBox(err.Error(), mbOK|mbIconErr)
 		return
 	}
 
-	remember := c.RememberPass
 	go func() {
 		// Clean up temp .rdp and transient credential only after mstsc exits (never race slow launches).
 		_ = cmd.Wait()
 		_ = os.Remove(rdpFile)
-		if !remember {
+		if savedTransient {
 			credDelete(host)
 		}
 	}()
@@ -386,7 +439,7 @@ func prefillCredentials() {
 	if cfg.Username == "" && u != "" {
 		setText(hUser, u)
 	}
-	if p != "" {
+	if p != "" && (cfg.Username == "" || strings.EqualFold(cfg.Username, u)) {
 		setText(hPass, p)
 	}
 }
@@ -457,10 +510,16 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 		pSetBkMode.Call(wParam, transparent)
 		return uintptr(bgBrush)
 	case wmCommand:
-		if handleCommand(int(wParam & 0xFFFF)) {
+		if (wParam>>16) == 0 && handleCommand(int(wParam&0xFFFF)) {
 			return 0
 		}
-	case wmClose, wmDestroy:
+	case wmDestroy:
+		for _, f := range []*syscall.Handle{&fontTitle, &fontBold, &fontNormal} {
+			if *f != 0 {
+				pDeleteObject.Call(uintptr(*f))
+				*f = 0
+			}
+		}
 		pPostQuitMessage.Call(0)
 		return 0
 	}
@@ -532,12 +591,18 @@ func createMainWindow() syscall.Handle {
 		0, 0, uintptr(hInst), 0,
 	)
 	hwnd := syscall.Handle(hwndR)
+	if hwnd == 0 {
+		return 0
+	}
 	pShowWindow.Call(uintptr(hwnd), swShow)
 	pUpdateWindow.Call(uintptr(hwnd))
 	return hwnd
 }
 
 func runMessageLoop(hwnd syscall.Handle) {
+	if hwnd == 0 {
+		return
+	}
 	var m msg
 	for {
 		r, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)

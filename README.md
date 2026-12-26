@@ -18,7 +18,7 @@ An enhanced fork of KDE [`krdp`](https://invent.kde.org/plasma/krdp) (based on `
 - Checking KDE Plasma 6 Wayland, Qt6/KF6 versions, `kscreen-doctor`, `qdbus6`, `ffmpeg` (`libx264`), free port (`3389`, or `3391` if busy), firewall status (`ufw`/`firewalld`), `xrdp` isolation, and keyboard remappers (`keyd`/`kanata`).
 - Installing missing packages on Ubuntu/Kubuntu/Debian (`apt`), Fedora (`dnf`), or Arch (`pacman`).
 - Using a prebuilt `dist/` bundle when present (zero compilation), otherwise building the **paired** `krdpserver` + `libKRdp.so*` targets so the ABI always matches.
-- Installing a managed fallback `org.kde.krdpserver.desktop` if the distro `krdp` package is not installed, so KWin Wayland grants screencast/`FakeInput` access.
+- Installing a dedicated `org.kde.krdpserver-enhanced.desktop` entry so KWin Wayland grants screencast/`FakeInput` access to `~/.local/bin/krdpserver-enhanced.bin`.
 - Generating a self-signed TLS certificate, creating the NLA SAM database (`--stdin`, mode `600`, no password in argv), enabling `SystemUserEnabled=true` in `~/.config/krdpserverrc` (with backup), optionally adding your user to the `input` group for local takeover, and starting `krdp-enhanced.service`.
 - Verifying bundle ABI (`dist/BUNDLE_INFO.txt`), installing missing runtime libraries (`freerdp3`, `kpipewire`, `qt6keychain`, `kf6*`, `ffmpeg`), checking `ldd` for zero missing `.so` files, optionally opening the port for **private LAN/VPN subnets only** (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`), and generating a ready-to-use **`VoyagerRDP.rdp`** file (multi-monitor + audio + NLA pre-enabled).
 
@@ -59,7 +59,7 @@ Useful flags:
 
 - **Android Microsoft Windows App taps hit the center of the screen:** by default the fresh app starts in *Mouse pointer* mode. Open its top floating menu bar and switch to the **Touch** (finger) icon.
 - **File manager or apps open invisibly when `xrdp` is also installed:** default `/etc/xrdp/startwm.sh` sources `/etc/X11/Xsession.d/95dbus_update-activation-env`, which overwrites the main Wayland `systemd --user` environment with `DISPLAY=:10.0` and `XDG_SESSION_TYPE=x11`. Let `install.sh` isolate `/etc/xrdp/startwm.sh` so `~/.xsession` runs inside its own `dbus-run-session` without touching the main session bus.
-- **Local keyboard takeover does not trigger yet:** log out and log back in once after `install.sh` adds your user to the `input` group. If you use `keyd`/`kanata`, verify `KRDP_INPUT_ALLOW_VIRTUAL` is set in `~/.config/systemd/user/krdp-enhanced.service`.
+- **Local keyboard takeover does not trigger yet:** log out and log back in once after `install.sh` adds your user to the `input` group. If you use `keyd`/`kanata`, check `KRDP_INPUT_IGNORE_DEVICES` in `~/.config/systemd/user/krdp-enhanced.service` (physical keyboards are polled directly via `EVIOCGKEY`).
 - **Always keep `krdpserver` and `libKRdp.so*` paired:** the private frame representation differs from distro packages. `install.sh` handles this automatically.
 
 ## Environment variables
@@ -72,7 +72,7 @@ Useful flags:
 | `KRDP_VIRTUAL_EXCLUSIVE` | unset | Disable physical outputs during virtual solo sessions (uses `krdp-display-mode`). |
 | `KRDP_DISPLAY_HELPER` | auto | Path to `krdp-display-mode` (falls back to `$PATH`, then `~/.local/bin/krdp-display-mode`). |
 | `KRDP_DISPLAY_STATE_FILE` | `$XDG_RUNTIME_DIR/krdp-display-state.json` | Where `krdp-display-mode` saves physical outputs & window geometries. |
-| `KRDP_PHONE_TARGET_WIDTH` | `704` | Target short side (px, `600..1280`) for phone-like virtual screens (`install.sh` sets `600`). |
+| `KRDP_PHONE_TARGET_WIDTH` | `704` | Target short side (px, `560..1280`) for phone-like virtual screens (`install.sh` sets `600`). |
 | `KRDP_PHONE_SCALE` | `1.0` | HiDPI render DPR for phone-like virtual screens (`install.sh` sets `1.5`). |
 | `KRDP_PHONE_PANEL_LOCATION` | `left` | Temporary Plasma panel edge during narrow (`<900 px`) phone solo sessions (`left`/`right`/`top`/`bottom`). |
 | `KRDP_PHONE_PANEL_HEIGHT` | `56` | Temporary Plasma panel thickness (px) during narrow phone solo sessions. |
@@ -80,7 +80,6 @@ Useful flags:
 | `KRDP_MULTI_VIRTUAL` | `1` | Set `0` to disable client-driven 2-monitor virtual outputs and use direct capture instead. |
 | `KRDP_LOCK_ON_DISCONNECT` | `0` | `1` locks the KDE screen when the last active session disconnects. |
 | `KRDP_LOCAL_TAKEOVER` | `0` | `1` enables local wake/lock on physical input and disconnect on local unlock. |
-| `KRDP_INPUT_ALLOW_VIRTUAL` | empty | Comma-separated substrings of virtual `/dev/input` device names to include (e.g. `keyd virtual keyboard`). |
 | `KRDP_INPUT_IGNORE_DEVICES` | empty | Comma-separated substrings of `/dev/input` device names to ignore. |
 | `KRDP_STATS` | unset | `1` enables periodic FPS/latency logging. |
 | `KRDP_FAST_SCALE` | unset | `1` uses fast LUT scaling instead of smooth scaling for mixed-DPI monitors. |
@@ -108,4 +107,4 @@ This creates a verified `dist/` bundle (`krdpserver`, `libKRdp.so*`, `SHA256SUMS
 ## Upstream & License
 
 Based on KDE `krdp` 6.6.4.
-Licensed under `LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL` — see [LICENSE](LICENSE), [`LICENSES/`](LICENSES/), and per-file SPDX headers.
+Licensed under `LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL` (with `src/DesktopEncoder.h` under `GPL-2.0-or-later`) — see [LICENSE](LICENSE), [`LICENSES/`](LICENSES/), and per-file SPDX headers.

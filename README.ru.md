@@ -18,7 +18,7 @@
 - Проверяет KDE Plasma 6 Wayland, версии Qt6/KF6, `kscreen-doctor`, `qdbus6`, `ffmpeg` (`libx264`), свободный порт (`3389`, либо `3391` если занят), статус фаервола (`ufw`/`firewalld`), изоляцию `xrdp` и ремапперы клавиатуры (`keyd`/`kanata`).
 - Ставит недостающие пакеты на Ubuntu/Kubuntu/Debian (`apt`), Fedora (`dnf`) или Arch (`pacman`).
 - Использует готовый бандл `dist/`, если он рядом (без компиляции), либо собирает **парную** сборку `krdpserver` + `libKRdp.so*`, чтобы ABI всегда совпадал.
-- Ставит временный `org.kde.krdpserver.desktop` (с меткой `# Managed-By: VoyagerRDP`), если системный пакет `krdp` не установлен, чтобы KWin Wayland разрешал захват экрана и `FakeInput`.
+- Ставит отдельный `org.kde.krdpserver-enhanced.desktop` (с меткой `# Managed-By: VoyagerRDP`), чтобы KWin Wayland разрешал захват экрана и `FakeInput` для `~/.local/bin/krdpserver-enhanced.bin`.
 - Создаёт самоподписанный TLS-сертификат, базу NLA SAM (`--stdin`, права `600`, без пароля в аргументах), включает `SystemUserEnabled=true` в `~/.config/krdpserverrc` (с бэкапом), при согласии добавляет пользователя в группу `input` для перехвата консоли и запускает `krdp-enhanced.service`.
 - Проверяет совместимость ABI готового архива (`dist/BUNDLE_INFO.txt`), доставляет недостающие системные библиотеки (`freerdp3`, `kpipewire`, `qt6keychain`, `kf6*`, `ffmpeg`), проверяет `ldd` (0 потерянных `.so`), предлагает открыть порт в `ufw`/`firewalld` **только для домашних и VPN-подсетей** (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`) и создаёт готовый файл **`VoyagerRDP.rdp`** (сразу со всеми мониторами, звуком и NLA).
 
@@ -59,7 +59,7 @@
 
 - **В Android Microsoft Windows App нажатия бьют в центр экрана:** свежее приложение стартует в режиме *Указатель мыши*. Откройте верхнюю панель меню и переключитесь на **Касание** (палец).
 - **После установки `xrdp` проводник и окна открываются невидимо:** стандартный `/etc/xrdp/startwm.sh` вызывает `/etc/X11/Xsession.d/95dbus_update-activation-env`, который перезаписывает основную Wayland-сессию `systemd --user` на `DISPLAY=:10.0` и `XDG_SESSION_TYPE=x11`. Согласитесь на изоляцию `/etc/xrdp/startwm.sh` в `install.sh` (либо сделайте её вручную, чтобы `~/.xsession` запускался в отдельном `dbus-run-session`).
-- **Перехват с клавиатуры ПК ещё не срабатывает:** один раз выйдите и войдите обратно после добавления пользователя в группу `input`. Если используете `keyd`/`kanata`, проверьте `KRDP_INPUT_ALLOW_VIRTUAL` в `~/.config/systemd/user/krdp-enhanced.service`.
+- **Перехват с клавиатуры ПК ещё не срабатывает:** один раз выйдите и войдите обратно после добавления пользователя в группу `input`. Если используете `keyd`/`kanata`, проверьте `KRDP_INPUT_IGNORE_DEVICES` в `~/.config/systemd/user/krdp-enhanced.service` (физические клавиатуры опрашиваются напрямую через `EVIOCGKEY`).
 - **Всегда держите `krdpserver` и `libKRdp.so*` парой:** внутреннее представление кадра отличается от системного пакета дистрибутива. `install.sh` делает это автоматически.
 
 ## Пакеты и сборка релиза
@@ -85,4 +85,4 @@
 
 ## Лицензия
 
-На базе KDE `krdp` 6.6.4. Лицензия: `LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL` — см. [LICENSE](LICENSE), [`LICENSES/`](LICENSES/) и SPDX-заголовки файлов.
+На базе KDE `krdp` 6.6.4. Лицензия: `LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL` (`src/DesktopEncoder.h` — `GPL-2.0-or-later`) — см. [LICENSE](LICENSE), [`LICENSES/`](LICENSES/) и SPDX-заголовки файлов.

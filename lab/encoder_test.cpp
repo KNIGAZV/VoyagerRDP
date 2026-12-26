@@ -2,6 +2,7 @@
 #include "DesktopEncoder.h"
 #include "DesktopMap.h"
 #include <chrono>
+#include <cstring>
 #include <thread>
 #include <iostream>
 #include <vector>
@@ -27,26 +28,34 @@ static bool verifyDecodeColors(const QByteArray &annexB, int w, int h) {
     const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!dec) return false;
     AVCodecContext *ctx = avcodec_alloc_context3(dec);
-    if (avcodec_open2(ctx, dec, nullptr) < 0) return false;
+    if (!ctx) return false;
+    if (avcodec_open2(ctx, dec, nullptr) < 0) {
+        avcodec_free_context(&ctx);
+        return false;
+    }
+    std::vector<uint8_t> padded(size_t(annexB.size()) + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+    std::memcpy(padded.data(), annexB.constData(), size_t(annexB.size()));
     AVPacket *pkt = av_packet_alloc();
-    pkt->data = reinterpret_cast<uint8_t *>(const_cast<char *>(annexB.constData()));
+    pkt->data = padded.data();
     pkt->size = annexB.size();
     AVFrame *frm = av_frame_alloc();
     bool ok = false;
     if (avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, frm) == 0) {
         SwsContext *sws = sws_getContext(frm->width, frm->height, AVPixelFormat(frm->format),
                                          w, h, AV_PIX_FMT_RGB24, SWS_POINT, nullptr, nullptr, nullptr);
-        std::vector<uint8_t> rgb(size_t(w) * h * 3);
-        uint8_t *dst[4] = {rgb.data(), nullptr, nullptr, nullptr};
-        int stride[4] = {w * 3, 0, 0, 0};
-        sws_scale(sws, frm->data, frm->linesize, 0, frm->height, dst, stride);
-        sws_freeContext(sws);
-        // Left monitor (DP-1) is red (200,30,30), right monitor (DP-2) is blue (30,30,200)
-        const uint8_t *l = &rgb[(size_t(500) * w + 500) * 3];
-        const uint8_t *r = &rgb[(size_t(500) * w + 2500) * 3];
-        std::cout << "DECODE_COLOR left=(" << int(l[0]) << "," << int(l[1]) << "," << int(l[2])
-                  << ") right=(" << int(r[0]) << "," << int(r[1]) << "," << int(r[2]) << ")\n";
-        ok = (l[0] > 160 && l[2] < 70 && r[0] < 70 && r[2] > 160);
+        if (sws) {
+            std::vector<uint8_t> rgb(size_t(w) * h * 3);
+            uint8_t *dst[4] = {rgb.data(), nullptr, nullptr, nullptr};
+            int stride[4] = {w * 3, 0, 0, 0};
+            sws_scale(sws, frm->data, frm->linesize, 0, frm->height, dst, stride);
+            sws_freeContext(sws);
+            // Left monitor (DP-1) is red (200,30,30), right monitor (DP-2) is blue (30,30,200)
+            const uint8_t *l = &rgb[(size_t(500) * w + 500) * 3];
+            const uint8_t *r = &rgb[(size_t(500) * w + 2500) * 3];
+            std::cout << "DECODE_COLOR left=(" << int(l[0]) << "," << int(l[1]) << "," << int(l[2])
+                      << ") right=(" << int(r[0]) << "," << int(r[1]) << "," << int(r[2]) << ")\n";
+            ok = (l[0] > 160 && l[2] < 70 && r[0] < 70 && r[2] > 160);
+        }
     }
     av_frame_free(&frm);
     av_packet_free(&pkt);

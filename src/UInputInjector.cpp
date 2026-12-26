@@ -165,14 +165,10 @@ bool UInputInjector::createRelMouse()
         return false;
     }
 
-    bool ok = (::ioctl(fd, UI_SET_EVBIT, EV_KEY) >= 0)
-        && (::ioctl(fd, UI_SET_EVBIT, EV_REL) >= 0)
+    bool ok = (::ioctl(fd, UI_SET_EVBIT, EV_REL) >= 0)
         && (::ioctl(fd, UI_SET_EVBIT, EV_SYN) >= 0);
 
-    for (int btn : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA}) {
-        ok = ok && (::ioctl(fd, UI_SET_KEYBIT, btn) >= 0);
-    }
-    for (int rel : {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES}) {
+    for (int rel : {REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES}) {
         ok = ok && (::ioctl(fd, UI_SET_RELBIT, rel) >= 0);
     }
 
@@ -196,8 +192,17 @@ bool UInputInjector::emitEvent(int fd, unsigned short type, unsigned short code,
     ev.type = type;
     ev.code = code;
     ev.value = value;
-    const ssize_t n = ::write(fd, &ev, sizeof(ev));
-    return n == sizeof(ev);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const ssize_t n = ::write(fd, &ev, sizeof(ev));
+        if (n == static_cast<ssize_t>(sizeof(ev))) {
+            return true;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    return false;
 }
 
 bool UInputInjector::sync(int fd)
@@ -207,15 +212,15 @@ bool UInputInjector::sync(int fd)
 
 void UInputInjector::movePointerAbsolute(const QPointF &pos, const QRect &workspace)
 {
-    if (!m_active || workspace.isEmpty()) {
+    if (!m_active || workspace.isEmpty() || !std::isfinite(pos.x()) || !std::isfinite(pos.y())) {
         return;
     }
     const double spanX = std::max(1, workspace.width() - 1);
     const double spanY = std::max(1, workspace.height() - 1);
     const double relX = std::clamp(pos.x() - workspace.x(), 0.0, spanX);
     const double relY = std::clamp(pos.y() - workspace.y(), 0.0, spanY);
-    const int absX = std::clamp<int>(std::llround((relX * kAbsMax) / spanX), 0, kAbsMax);
-    const int absY = std::clamp<int>(std::llround((relY * kAbsMax) / spanY), 0, kAbsMax);
+    const int absX = static_cast<int>(std::clamp<long long>(std::llround((relX * kAbsMax) / spanX), 0, kAbsMax));
+    const int absY = static_cast<int>(std::clamp<long long>(std::llround((relY * kAbsMax) / spanY), 0, kAbsMax));
 
     emitEvent(m_absMouseFd, EV_ABS, ABS_X, absX);
     emitEvent(m_absMouseFd, EV_ABS, ABS_Y, absY);
@@ -224,16 +229,31 @@ void UInputInjector::movePointerAbsolute(const QPointF &pos, const QRect &worksp
 
 void UInputInjector::sendMouseButton(int button, bool pressed)
 {
-    if (!m_active || button <= 0) {
+    if (!m_active) {
         return;
     }
-    if (pressed) {
-        m_pressedButtons.insert(button);
-    } else {
-        m_pressedButtons.erase(button);
+    switch (button) {
+    case BTN_LEFT:
+    case BTN_RIGHT:
+    case BTN_MIDDLE:
+    case BTN_SIDE:
+    case BTN_EXTRA:
+        break;
+    default:
+        return;
     }
-    emitEvent(m_absMouseFd, EV_KEY, static_cast<unsigned short>(button), pressed ? 1 : 0);
-    sync(m_absMouseFd);
+    if (emitEvent(m_absMouseFd, EV_KEY, static_cast<unsigned short>(button), pressed ? 1 : 0) && sync(m_absMouseFd)) {
+        if (pressed) {
+            m_pressedButtons.insert(button);
+        } else {
+            m_pressedButtons.erase(button);
+        }
+    } else {
+        if (pressed) {
+            m_pressedButtons.insert(button);
+        }
+        qCWarning(KRDP) << "UInputInjector failed writing mouse button" << button << "pressed=" << pressed << std::strerror(errno);
+    }
 }
 
 void UInputInjector::sendWheel(int angleDeltaX, int angleDeltaY)
@@ -243,24 +263,30 @@ void UInputInjector::sendWheel(int angleDeltaX, int angleDeltaY)
     }
     bool dirty = false;
     if (angleDeltaY != 0) {
-        emitEvent(m_relMouseFd, EV_REL, REL_WHEEL_HI_RES, angleDeltaY);
-        m_wheelAccumV += angleDeltaY;
-        const int ticks = m_wheelAccumV / kNotchUnits;
-        if (ticks != 0) {
-            emitEvent(m_relMouseFd, EV_REL, REL_WHEEL, ticks);
-            m_wheelAccumV -= ticks * kNotchUnits;
+        if ((angleDeltaY > 0 && m_wheelAccumV < 0) || (angleDeltaY < 0 && m_wheelAccumV > 0)) {
+            m_wheelAccumV = 0;
         }
-        dirty = true;
+        if (emitEvent(m_relMouseFd, EV_REL, REL_WHEEL_HI_RES, angleDeltaY)) {
+            m_wheelAccumV += angleDeltaY;
+            const int ticks = m_wheelAccumV / kNotchUnits;
+            if (ticks != 0 && emitEvent(m_relMouseFd, EV_REL, REL_WHEEL, ticks)) {
+                m_wheelAccumV -= ticks * kNotchUnits;
+            }
+            dirty = true;
+        }
     }
     if (angleDeltaX != 0) {
-        emitEvent(m_relMouseFd, EV_REL, REL_HWHEEL_HI_RES, angleDeltaX);
-        m_wheelAccumH += angleDeltaX;
-        const int ticks = m_wheelAccumH / kNotchUnits;
-        if (ticks != 0) {
-            emitEvent(m_relMouseFd, EV_REL, REL_HWHEEL, ticks);
-            m_wheelAccumH -= ticks * kNotchUnits;
+        if ((angleDeltaX > 0 && m_wheelAccumH < 0) || (angleDeltaX < 0 && m_wheelAccumH > 0)) {
+            m_wheelAccumH = 0;
         }
-        dirty = true;
+        if (emitEvent(m_relMouseFd, EV_REL, REL_HWHEEL_HI_RES, angleDeltaX)) {
+            m_wheelAccumH += angleDeltaX;
+            const int ticks = m_wheelAccumH / kNotchUnits;
+            if (ticks != 0 && emitEvent(m_relMouseFd, EV_REL, REL_HWHEEL, ticks)) {
+                m_wheelAccumH -= ticks * kNotchUnits;
+            }
+            dirty = true;
+        }
     }
     if (dirty) {
         sync(m_relMouseFd);
@@ -272,13 +298,18 @@ void UInputInjector::sendKey(int keycode, bool pressed)
     if (!m_active || keycode <= 0 || keycode > 248) {
         return;
     }
-    if (pressed) {
-        m_pressedKeys.insert(keycode);
+    if (emitEvent(m_kbdFd, EV_KEY, static_cast<unsigned short>(keycode), pressed ? 1 : 0) && sync(m_kbdFd)) {
+        if (pressed) {
+            m_pressedKeys.insert(keycode);
+        } else {
+            m_pressedKeys.erase(keycode);
+        }
     } else {
-        m_pressedKeys.erase(keycode);
+        if (pressed) {
+            m_pressedKeys.insert(keycode);
+        }
+        qCWarning(KRDP) << "UInputInjector failed writing key" << keycode << "pressed=" << pressed << std::strerror(errno);
     }
-    emitEvent(m_kbdFd, EV_KEY, static_cast<unsigned short>(keycode), pressed ? 1 : 0);
-    sync(m_kbdFd);
 }
 
 void UInputInjector::releaseAll()

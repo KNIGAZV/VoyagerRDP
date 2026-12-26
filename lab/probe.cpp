@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     QObject::connect(&server,&KRdp::Server::newConnectionCreated,&app,[f](KRdp::RdpConnection *c){
         auto timer = new QTimer(c);
         QObject::connect(timer,&QTimer::timeout,c,[c,f]{
-            if (c->state()==KRdp::RdpConnection::State::Streaming) c->videoStream()->queueFrame(f);
+            if (c->state()==KRdp::RdpConnection::State::Streaming && c->videoStream()) c->videoStream()->queueFrame(f);
         });
         timer->start(100);
     });

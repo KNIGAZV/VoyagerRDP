@@ -111,6 +111,10 @@ if [[ -n "$OPT_PORT" ]]; then
     exit 2
   fi
 fi
+if ! python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "$OPT_ADDRESS" >/dev/null 2>&1; then
+  echo "$(t "Invalid --address (expected IPv4/IPv6 literal):" "Некорректный --address (ожидается IPv4/IPv6 адрес):") $OPT_ADDRESS" >&2
+  exit 2
+fi
 case "$OPT_VIDEO" in
   auto|nvenc|software) ;;
   *) echo "$(t "Invalid --video (auto|nvenc|software):" "Некорректный --video (auto|nvenc|software):") $OPT_VIDEO" >&2; exit 2 ;;
@@ -251,6 +255,8 @@ get_primary_ip() {
 }
 
 [[ -x "$BIN_SERVER" ]] || fail "$(t "Missing packaged binary:" "Не найден бинарник пакета:") $BIN_SERVER"
+[[ -x "$SAM_BIN" ]] || fail "$(t "Missing SAM helper:" "Не найден помощник SAM:") $SAM_BIN"
+[[ -x "$HELPER_BIN" ]] || fail "$(t "Missing display helper:" "Не найден помощник дисплеев:") $HELPER_BIN"
 
 VIDEO_BACKEND="$OPT_VIDEO"
 if [[ "$VIDEO_BACKEND" == "auto" ]]; then
@@ -268,11 +274,16 @@ if [[ -z "$CHOSEN_PORT" ]]; then
   fi
 fi
 
-mkdir -p "$DATA_DIR" "$UNIT_DIR"
+mkdir -p -m 700 "$DATA_DIR"
+mkdir -p "$UNIT_DIR"
 if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
   say "$(t "Generating TLS certificate..." "Создаю TLS-сертификат...")"
-  openssl req -x509 -newkey rsa:4096 -nodes -days 3650 -subj "/CN=$(hostname -s 2>/dev/null || echo krdp)" \
-    -keyout "$KEY_FILE" -out "$CERT_FILE" >/dev/null 2>&1
+  SSL_ERR=""
+  if ! SSL_ERR="$(umask 077; openssl req -x509 -newkey rsa:4096 -nodes -days 3650 -subj "/CN=$(hostname -s 2>/dev/null || echo krdp)" \
+    -keyout "$KEY_FILE" -out "$CERT_FILE" 2>&1 >/dev/null)"; then
+    rm -f "$KEY_FILE" "$CERT_FILE"
+    fail "$(t "Failed to generate TLS certificate:" "Не удалось создать TLS-сертификат:") ${SSL_ERR}"
+  fi
   chmod 600 "$KEY_FILE"
 fi
 
@@ -292,20 +303,48 @@ else
 fi
 
 python3 - "$CONFIG_FILE" << 'PY_RC'
-import datetime, pathlib, shutil, sys
+import datetime, os, pathlib, shutil, sys, tempfile
 p = pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True)
 today = datetime.date.today().strftime("%Y%m%d")
+
+def atomic_write(target: pathlib.Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".")
+    tmp = pathlib.Path(tmp_name)
+    try:
+        if target.exists():
+            os.fchmod(fd, target.stat().st_mode & 0o777)
+        else:
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, target)
+
 if p.exists():
     txt = p.read_text(encoding="utf-8", errors="replace")
-    if "SystemUserEnabled=true" in txt: sys.exit(0)
+    lines = txt.splitlines()
+    in_gen = False
+    already_enabled = False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_gen = (s.lower() == "[general]")
+            continue
+        if in_gen and not s.startswith(("#", ";")) and s.replace(" ", "") == "SystemUserEnabled=true":
+            already_enabled = True
+            break
+    if already_enabled:
+        sys.exit(0)
     shutil.copy2(p, p.with_name(p.name + f".bak_{today}"))
     out, in_gen, wrote = [], False, False
-    for line in txt.splitlines():
+    for line in lines:
         s = line.strip()
         if s.startswith("[") and s.endswith("]"):
             if in_gen and not wrote: out.append("SystemUserEnabled=true"); wrote = True
             in_gen = (s.lower() == "[general]"); out.append(line); continue
-        if in_gen and s.startswith("SystemUserEnabled="):
+        if in_gen and not s.startswith(("#", ";")) and s.startswith("SystemUserEnabled="):
             if not wrote: out.append("SystemUserEnabled=true"); wrote = True
             continue
         out.append(line)
@@ -314,9 +353,9 @@ if p.exists():
             if out and out[-1].strip(): out.append("")
             out.append("[General]")
         out.append("SystemUserEnabled=true")
-    p.write_text("\n".join(out) + "\n", encoding="utf-8")
+    atomic_write(p, "\n".join(out) + "\n")
 else:
-    p.write_text("[General]\nSystemUserEnabled=true\n", encoding="utf-8")
+    atomic_write(p, "[General]\nSystemUserEnabled=true\n")
 PY_RC
 
 NEED_RELOGIN=0
@@ -367,7 +406,7 @@ fi
   cat << UNIT_EOF
 [Unit]
 Description=VoyagerRDP Server (KDE Plasma 6 Wayland)
-After=plasma-workspace.target
+After=plasma-core.target
 
 [Service]
 Type=simple
@@ -417,7 +456,7 @@ fi
 
 IP="$(get_primary_ip)"
 RDP_FILE="$DATA_DIR/VoyagerRDP.rdp"
-cat > "$RDP_FILE" << RDP_EOF
+(umask 077; cat > "$RDP_FILE" << RDP_EOF
 full address:s:${IP}:${CHOSEN_PORT}
 username:s:${USER}
 use multimon:i:1
@@ -428,11 +467,15 @@ authentication level:i:2
 prompt for credentials:i:1
 desktopwidth:i:1920
 desktopheight:i:1080
+audiomode:i:0
+audiocapturemode:i:0
+redirectclipboard:i:1
 RDP_EOF
-chmod 644 "$RDP_FILE"
+)
+chmod 600 "$RDP_FILE"
 if [[ -d "$HOME/Desktop" ]]; then
   cp -f "$RDP_FILE" "$HOME/Desktop/VoyagerRDP.rdp"
-  chmod 644 "$HOME/Desktop/VoyagerRDP.rdp"
+  chmod 600 "$HOME/Desktop/VoyagerRDP.rdp"
 fi
 
 MSG="$(t "VoyagerRDP is ready!\nAddress: ${IP}:${CHOSEN_PORT}\nUsername: ${USER}\nWindows shortcut: ${RDP_FILE} (multi-monitor enabled)." "VoyagerRDP готов!\nАдрес: ${IP}:${CHOSEN_PORT}\nЛогин: ${USER}\nЯрлык для Windows: ${RDP_FILE} (все мониторы уже включены).")"
