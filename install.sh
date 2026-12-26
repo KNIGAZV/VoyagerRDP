@@ -716,7 +716,8 @@ fi
 
 say "$(t "Installing files to $PREFIX_BIN and $PREFIX_LIB..." "Устанавливаю файлы в $PREFIX_BIN и $PREFIX_LIB...")"
 mkdir -p "$PREFIX_BIN" "$PREFIX_LIB" "$UNIT_DIR"
-mkdir -p -m 700 "$DATA_DIR"
+mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
 
 if systemctl --user is-active --quiet krdp-enhanced.service 2>/dev/null; then
   systemctl --user stop krdp-enhanced.service || true

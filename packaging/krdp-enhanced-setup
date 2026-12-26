@@ -274,7 +274,8 @@ if [[ -z "$CHOSEN_PORT" ]]; then
   fi
 fi
 
-mkdir -p -m 700 "$DATA_DIR"
+mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
 mkdir -p "$UNIT_DIR"
 if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
   say "$(t "Generating TLS certificate..." "Создаю TLS-сертификат...")"

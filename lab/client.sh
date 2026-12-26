@@ -8,7 +8,7 @@ xrandr --addmode DUMMY1 800x600 || true
 xrandr --output DUMMY0 --mode 800x600 --primary --pos 0x0 --output DUMMY1 --mode 800x600 --pos 800x0
 xrandr --listmonitors
 xfreerdp3 /list:monitor || true
-for iteration in 1 2; do
+for _ in 1 2; do
 xfreerdp3 /v:127.0.0.1:39389 /u:test /from-stdin:force /cert:ignore /sec:tls /multimon /gfx:AVC420:on -clipboard /audio-mode:2 -mouse-motion < /probe/token > /tmp/client.log 2>&1 &
 client=$!
 sleep 4
