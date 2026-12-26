@@ -574,13 +574,24 @@ def _apply_enable_outputs(entries: list[dict]) -> tuple[list[str], list[str], st
         restored_names.append(name)
     if not restored_names:
         return [], [], ""
-    r = subprocess.run(args, env=_env(), capture_output=True, text=True, timeout=10)
-    out_txt = (r.stdout or "") + (r.stderr or "")
-    if r.returncode != 0 or "applying config failed" in out_txt.lower():
-        fb = ["kscreen-doctor"] + [f"output.{n}.enable" for n in restored_names]
-        r2 = subprocess.run(fb, env=_env(), capture_output=True, text=True, timeout=10)
-        out_txt = (r2.stdout or "") + (r2.stderr or "")
-    _, after_outs = wait_physical_enabled(restored_names, timeout_s=3.5)
+    fb = ["kscreen-doctor"] + [f"output.{n}.enable" for n in restored_names]
+    out_txt = ""
+    failed = list(restored_names)
+    # Retry with short backoff so transient DRM EACCES (VT switch, virtual teardown,
+    # or S3 resume race) cannot strand the session with zero enabled outputs.
+    attempts = [(args, 0.0), (fb, 0.5), (args, 1.0), (fb, 1.5), (fb, 2.0)]
+    for cmd, delay_s in attempts:
+        if delay_s > 0:
+            time.sleep(delay_s)
+        r = subprocess.run(cmd, env=_env(), capture_output=True, text=True, timeout=10)
+        out_txt = (r.stdout or "") + (r.stderr or "")
+        if r.returncode == 0 and "applying config failed" not in out_txt.lower():
+            _, after_outs = wait_physical_enabled(restored_names, timeout_s=3.5)
+            after_by_name = {o["name"]: o for o in (after_outs or parse_kscreen())}
+            failed = [n for n in restored_names if not after_by_name.get(n, {}).get("enabled")]
+            if not failed:
+                return restored_names, [], out_txt
+    _, after_outs = wait_physical_enabled(restored_names, timeout_s=1.0)
     after_by_name = {o["name"]: o for o in (after_outs or parse_kscreen())}
     failed = [n for n in restored_names if not after_by_name.get(n, {}).get("enabled")]
     return restored_names, failed, out_txt
