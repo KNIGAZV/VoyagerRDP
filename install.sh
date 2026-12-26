@@ -492,17 +492,6 @@ else
   ok "$(t "Selected port" "Выбран порт"): $CHOSEN_PORT"
 fi
 
-ALLOW_VIRTUAL=""
-if [[ -r /proc/bus/input/devices ]]; then
-  if grep -qi 'keyd virtual keyboard' /proc/bus/input/devices; then
-    ALLOW_VIRTUAL="keyd virtual keyboard,keyd virtual pointer"
-    ok "$(t "Detected keyd -> enabling LocalTakeover support" "Обнаружен keyd -> автоматически включим поддержку в LocalTakeover")"
-  elif grep -qi 'kanata' /proc/bus/input/devices; then
-    ALLOW_VIRTUAL="kanata"
-    ok "$(t "Detected kanata -> enabling LocalTakeover support" "Обнаружен kanata -> автоматически включим поддержку в LocalTakeover")"
-  fi
-fi
-
 IN_INPUT_GROUP=0
 if [[ " $(id -nG "$USER") " == *" input "* ]]; then
   IN_INPUT_GROUP=1
@@ -628,12 +617,17 @@ install_deps_debian() {
     run_root bash -c '
       set -euo pipefail
       export DEBIAN_FRONTEND=noninteractive
-      if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && ! grep -q "deb-src" /etc/apt/sources.list.d/ubuntu.sources; then
-        cp -p /etc/apt/sources.list.d/ubuntu.sources "/etc/apt/sources.list.d/ubuntu.sources.bak_$(date +%Y%m%d)"
-        sed -i "s/^Types: deb$/Types: deb deb-src/" /etc/apt/sources.list.d/ubuntu.sources
-      fi
+      for src_file in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/debian.sources; do
+        if [ -f "$src_file" ] && ! grep -q "deb-src" "$src_file"; then
+          cp -p "$src_file" "${src_file}.bak_$(date +%Y%m%d)"
+          sed -i "s/^Types: deb$/Types: deb deb-src/" "$src_file"
+        fi
+      done
       apt-get -o Acquire::Retries=2 update
-      apt-get -y --no-install-recommends build-dep krdp
+      apt-get -y --no-install-recommends build-dep krdp || {
+        echo "ERROR: 'apt-get build-dep krdp' failed. Enable deb-src repositories or download a prebuilt release archive." >&2
+        exit 1
+      }
       apt-get -y --no-install-recommends install ninja-build g++ cmake pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev ffmpeg python3 openssl libkscreen-bin qt6-tools-dev-tools || \
       apt-get -y --no-install-recommends install ninja-build g++ cmake pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev ffmpeg python3 openssl
     '
@@ -647,7 +641,7 @@ install_deps_fedora() {
   else
     say "$(t "Installing build and runtime dependencies (dnf)..." "Устанавливаю зависимости сборки и запуска (dnf)...")"
     run_root dnf builddep -y krdp || warn "$(t "dnf builddep krdp failed — check RPM/source repositories." "dnf builddep krdp не сработал — проверьте репозитории RPM/source.")"
-    run_root dnf install -y ninja-build gcc-c++ cmake pkgconf-pkg-config ffmpeg-free-devel qtkeychain-qt6-devel python3 openssl libkscreen qt6-qttools || \
+    run_root dnf install -y ninja-build gcc-c++ cmake pkgconf-pkg-config ffmpeg-free-devel pipewire-devel qtkeychain-qt6-devel python3 openssl libkscreen qt6-qttools || \
       fail "$(t "Failed to install build dependencies via dnf." "Не удалось установить зависимости сборки через dnf.")"
   fi
 }
@@ -888,6 +882,7 @@ ExecStart=%h/.local/bin/krdpserver-enhanced --plasma --desktopfile org.kde.krdps
 ExecStopPost=-%h/.local/bin/krdp-display-mode restore-if-needed
 
 Environment=KRDP_DESKTOP_VIDEO=${VIDEO_BACKEND}
+Environment=KRDP_SPLIT_H264=1
 Environment=KRDP_SAM_FILE=%h/.local/share/krdp/sam.db
 
 Environment=KRDP_SINGLE_CLIENT_VIRTUAL=1
@@ -901,9 +896,6 @@ Environment=KRDP_PHONE_PANEL_ROWS=1
 Environment=KRDP_LOCK_ON_DISCONNECT=1
 Environment=KRDP_LOCAL_TAKEOVER=1
 UNIT_EOF
-  if [[ -n "$ALLOW_VIRTUAL" ]]; then
-    printf 'Environment="KRDP_INPUT_ALLOW_VIRTUAL=%s"\n' "$ALLOW_VIRTUAL"
-  fi
   cat << 'UNIT_TAIL'
 
 Environment=QT_QPA_PLATFORM=wayland

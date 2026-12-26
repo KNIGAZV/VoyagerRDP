@@ -12,6 +12,9 @@ ExecStopPost=-%h/.local/bin/krdp-display-mode restore-if-needed
 # Video backend: "nvenc" (NVIDIA hardware VBR) or "software" (x264)
 Environment=KRDP_DESKTOP_VIDEO=nvenc
 
+# Split wide dual-monitor frames into separate GFX surfaces (fixes merged 2-monitor view in Windows)
+Environment=KRDP_SPLIT_H264=1
+
 # Optional NLA/CredSSP authentication via WinPR SAM database (create with contrib/krdp-setup-sam)
 Environment=KRDP_SAM_FILE=%h/.local/share/krdp/sam.db
 
@@ -31,10 +34,8 @@ Environment=KRDP_LOCK_ON_DISCONNECT=1
 # Requires read access to /dev/input/event* (e.g. add your user to the 'input' group)
 Environment=KRDP_LOCAL_TAKEOVER=1
 
-# Optional comma-separated evdev device name filters for local takeover:
-# If you use a keyboard remapper that grabs physical keyboards (e.g. keyd, kanata):
-#Environment="KRDP_INPUT_ALLOW_VIRTUAL=keyd virtual keyboard,keyd virtual pointer"
-# Ignore virtual/synthetic input devices if needed:
+# LocalTakeoverMonitor polls physical keyboards via EVIOCGKEY (works even with keyd/kanata).
+# Optional comma-separated evdev device names to ignore:
 #Environment="KRDP_INPUT_IGNORE_DEVICES=ydotoold"
 
 # Optional periodic FPS/latency logging

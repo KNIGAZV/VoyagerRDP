@@ -26,6 +26,7 @@ BuildRequires:  kf6-kstatusnotifieritem-devel
 BuildRequires:  kf6-kcrash-devel
 BuildRequires:  kf6-kguiaddons-devel
 BuildRequires:  kpipewire-devel
+BuildRequires:  pipewire-devel
 BuildRequires:  freerdp-devel >= 3.1
 BuildRequires:  freerdp
 BuildRequires:  plasma-wayland-protocols-devel

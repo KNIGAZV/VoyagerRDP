@@ -4,7 +4,9 @@
 
 Доработанный форк KDE [`krdp`](https://invent.kde.org/plasma/krdp) (на базе `6.6.4`) для ежедневной работы по удалённому рабочему столу в **KDE Plasma 6 Wayland** с **Windows (`mstsc /multimon`)** и **Android (Microsoft Windows App)**.
 
-> **Быстрый старт (в один клик):** скачайте архив релиза (с готовой папкой `dist/`, если есть) или клонируйте репозиторий, откройте папку и **дважды кликните `Install VoyagerRDP.desktop`** — либо запустите `./install.sh`.
+> **Быстрый старт (в один клик, без сборки на Ubuntu/Kubuntu 26.04 x86_64):** скачайте **`voyagerrdp-6.6.4-linux-x86_64.tar.gz`** (или `.deb`) из раздела [**Releases**](https://github.com/KNIGAZV/VoyagerRDP/releases/latest), распакуйте и **дважды кликните `Install VoyagerRDP.desktop`** — либо запустите `./install.sh`.
+>
+> **Сборка из исходников на других дистрибутивах:** нужна KDE Plasma 6 на Wayland, **Qt 6.10+** и **KF6 6.22+**.
 
 ## Быстрая установка
 

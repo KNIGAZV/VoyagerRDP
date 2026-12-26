@@ -268,13 +268,6 @@ if [[ -z "$CHOSEN_PORT" ]]; then
   fi
 fi
 
-ALLOW_VIRTUAL=""
-if [[ -r /proc/bus/input/devices ]]; then
-  if grep -qi 'keyd virtual keyboard' /proc/bus/input/devices; then ALLOW_VIRTUAL="keyd virtual keyboard,keyd virtual pointer"
-  elif grep -qi 'kanata' /proc/bus/input/devices; then ALLOW_VIRTUAL="kanata"
-  fi
-fi
-
 mkdir -p "$DATA_DIR" "$UNIT_DIR"
 if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
   say "$(t "Generating TLS certificate..." "Создаю TLS-сертификат...")"
@@ -383,6 +376,7 @@ ExecStart=${BIN_SERVER} --plasma --desktopfile ${DESKTOP_ID} --address ${OPT_ADD
 ExecStopPost=-${HELPER_BIN} restore-if-needed
 
 Environment=KRDP_DESKTOP_VIDEO=${VIDEO_BACKEND}
+Environment=KRDP_SPLIT_H264=1
 Environment=KRDP_SAM_FILE=%h/.local/share/krdp/sam.db
 Environment=KRDP_SINGLE_CLIENT_VIRTUAL=1
 Environment=KRDP_VIRTUAL_EXCLUSIVE=1
@@ -394,9 +388,6 @@ Environment=KRDP_PHONE_PANEL_ROWS=1
 Environment=KRDP_LOCK_ON_DISCONNECT=1
 Environment=KRDP_LOCAL_TAKEOVER=1
 UNIT_EOF
-  if [[ -n "$ALLOW_VIRTUAL" ]]; then
-    printf 'Environment="KRDP_INPUT_ALLOW_VIRTUAL=%s"\n' "$ALLOW_VIRTUAL"
-  fi
   cat << 'UNIT_TAIL'
 
 Environment=QT_QPA_PLATFORM=wayland
