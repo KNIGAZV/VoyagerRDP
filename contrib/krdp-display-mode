@@ -204,7 +204,8 @@ def capture_panels() -> list[dict]:
     js = (
         'var ps = panels(); var o = []; '
         'for (var i = 0; i < ps.length; i++) { '
-        '  var p = ps[i]; var item = {id: p.id, h: p.height, loc: p.location, tasks: []}; '
+        '  var p = ps[i]; var g = (p.screen >= 0 && p.screen < screenCount) ? screenGeometry(p.screen) : null; '
+        '  var item = {id: p.id, screen: p.screen, screenGeom: g ? {x: g.x, y: g.y, w: g.width, h: g.height} : null, h: p.height, loc: p.location, tasks: []}; '
         '  var ws = p.widgets(); '
         '  for (var j = 0; j < ws.length; j++) { '
         '    if (ws[j].type === "org.kde.plasma.icontasks") { '
@@ -263,6 +264,17 @@ def restore_panels(panels: list[dict]) -> None:
         'var ps = panels(); '
         'for (var i = 0; i < ps.length; i++) { '
         '  var p = ps[i]; var s = byId[String(p.id)]; if (!s) continue; '
+        '  var targetScreen = -1; '
+        '  if (s.screenGeom && typeof s.screenGeom.x === "number" && typeof s.screenGeom.y === "number") { '
+        '    for (var si = 0; si < screenCount; si++) { '
+        '      var sg = screenGeometry(si); '
+        '      if (sg && sg.x === s.screenGeom.x && sg.y === s.screenGeom.y) { targetScreen = si; break; } '
+        '    } '
+        '  } '
+        '  if (targetScreen < 0 && typeof s.screen === "number" && s.screen >= 0 && s.screen < screenCount) { '
+        '    targetScreen = s.screen; '
+        '  } '
+        '  if (targetScreen >= 0 && p.screen !== targetScreen) p.screen = targetScreen; '
         '  if (s.loc && p.location !== s.loc) p.location = s.loc; '
         '  if (s.h && s.h > 0) p.height = s.h; '
         '  var ws = p.widgets(); '
@@ -859,9 +871,17 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
         by_pid = {str(x.get("id")): x for x in cur_panels}
         for sp in panels:
             cp = by_pid.get(str(sp.get("id")))
-            if cp and (cp.get("loc") != sp.get("loc") or int(cp.get("h", 0)) != int(sp.get("h", 0))):
-                panels_need_restore = True
-                break
+            if cp:
+                screen_mismatch = False
+                sp_geom = sp.get("screenGeom")
+                cp_geom = cp.get("screenGeom")
+                if isinstance(sp_geom, dict) and isinstance(cp_geom, dict):
+                    screen_mismatch = (sp_geom.get("x") != cp_geom.get("x") or sp_geom.get("y") != cp_geom.get("y"))
+                elif isinstance(sp.get("screen"), int) and isinstance(cp.get("screen"), int):
+                    screen_mismatch = (sp["screen"] != cp["screen"])
+                if screen_mismatch or cp.get("loc") != sp.get("loc") or int(cp.get("h", 0)) != int(sp.get("h", 0)):
+                    panels_need_restore = True
+                    break
     if only_if_needed and not needs_restore and not panels_need_restore:
         if RESTORE_PENDING.exists() and not any((not is_physical(o["name"])) and o["enabled"] for o in outs):
             try:
@@ -893,6 +913,7 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
     if wins:
         # First synchronous restore pass right away while RESTORE_PENDING still protects saved state
         restore_windows(wins)
+    if wins or panels:
         # Second pass after virtual output is removed & Plasma settles (clears RESTORE_PENDING)
         subprocess.Popen(
             [sys.executable, __file__, "_restore-wins-delayed"],
@@ -918,6 +939,8 @@ def restore_wins_delayed() -> None:
             try:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
+                    if data.get("panels"):
+                        restore_panels(data.get("panels") or [])
                     restore_windows(data.get("windows") or [])
             except (OSError, ValueError) as exc:
                 print(f"krdp-display-mode: delayed window restore failed: {exc}", file=sys.stderr)
