@@ -478,15 +478,29 @@ def fit_windows_delayed() -> None:
             if ACTIVE_FLAG.exists():
                 fit_windows()
 
-def restore_windows(wins: list[dict]) -> None:
+def restore_windows(wins: list[dict], physical: list[dict] | None = None) -> None:
     """Restore saved geometry/maximize/minimized state for matching windows."""
     if not wins:
         return
     data_js = json.dumps(wins, ensure_ascii=True)
+    phys_js = json.dumps(physical or [], ensure_ascii=True)
     js = f'''
 var saved = {data_js};
+var physList = {phys_js};
 var byId = {{}};
 for (var i = 0; i < saved.length; i++) byId[saved[i].id] = saved[i];
+var physByName = {{}};
+for (var i = 0; i < physList.length; i++) {{
+    var ph = physList[i];
+    if (!ph || !ph.name) continue;
+    var parts = String(ph.pos || "0,0").split(",");
+    physByName[ph.name] = {{
+        x: Number(parts[0]) || 0,
+        y: Number(parts[1]) || 0,
+        w: Number(ph.w) || 1920,
+        h: Number(ph.h) || 1080
+    }};
+}}
 var wins = workspace.windowList();
 for (var i = 0; i < wins.length; i++) {{
     var w = wins[i];
@@ -494,14 +508,29 @@ for (var i = 0; i < wins.length; i++) {{
     if (!s || !w.normalWindow || w.specialWindow) continue;
     try {{
         var savedMax = s.max || 0;
+        var wasMin = !!w.minimized;
+        // KWin 6 ignores frameGeometry/setMaximize updates on minimized windows reliably.
+        if (wasMin) w.minimized = false;
         if (w.setMaximize && w.maximizeMode) w.setMaximize(false, false);
-        w.frameGeometry = {{x: s.x, y: s.y, width: s.w, height: s.h}};
-        if (w.setMaximize && savedMax) w.setMaximize((savedMax & 1) !== 0, (savedMax & 2) !== 0);
+        if (savedMax === 3 && w.setMaximize) {{
+            // Move onto the saved physical monitor before re-maximizing so KWin expands
+            // to the full real display instead of keeping a shrunk virtual-screen size.
+            var mon = physByName[s.out || ""];
+            var tx = mon ? (mon.x + 20) : (s.x + 20);
+            var ty = mon ? (mon.y + 20) : (s.y + 20);
+            var tw = mon ? Math.max(400, Math.min(1000, mon.w - 40)) : Math.max(400, Math.min(1000, s.w));
+            var th = mon ? Math.max(300, Math.min(650, mon.h - 80)) : Math.max(300, Math.min(650, s.h));
+            w.frameGeometry = {{x: tx, y: ty, width: tw, height: th}};
+            w.setMaximize(true, true);
+        }} else {{
+            w.frameGeometry = {{x: s.x, y: s.y, width: s.w, height: s.h}};
+            if (w.setMaximize && savedMax) w.setMaximize((savedMax & 1) !== 0, (savedMax & 2) !== 0);
+        }}
         if (s.min) w.minimized = true;
     }} catch (e) {{}}
 }}
 '''
-    _run_kwin_script("krdp-restore-wins", "krdp_restore_wins", js, settle_s=0.2)
+    _run_kwin_script("krdp-restore-wins", "krdp_restore_wins", js, settle_s=0.25)
 
 def save_state() -> None:
     """Persist enabled physical outputs plus window and panel state."""
@@ -912,7 +941,7 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
         restore_panels(panels)
     if wins:
         # First synchronous restore pass right away while RESTORE_PENDING still protects saved state
-        restore_windows(wins)
+        restore_windows(wins, phys_list)
     if wins or panels:
         # Second pass after virtual output is removed & Plasma settles (clears RESTORE_PENDING)
         subprocess.Popen(
@@ -931,7 +960,16 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
 
 def restore_wins_delayed() -> None:
     """Second window-restore pass after the virtual output is gone."""
-    time.sleep(1.2)
+    # Wait up to 4.5 s for KWin to finish tearing down Virtual-KRDP-* outputs before
+    # final geometry/panel restore; otherwise windows get clamped to the virtual size.
+    deadline = time.monotonic() + 4.5
+    time.sleep(0.8)
+    while time.monotonic() < deadline:
+        outs = parse_kscreen()
+        if not any((not is_physical(o["name"])) and o["enabled"] for o in outs):
+            break
+        time.sleep(0.25)
+    time.sleep(0.4)
     with _FileLock(LOCK_FILE):
         if ACTIVE_FLAG.exists():
             return
@@ -941,7 +979,7 @@ def restore_wins_delayed() -> None:
                 if isinstance(data, dict):
                     if data.get("panels"):
                         restore_panels(data.get("panels") or [])
-                    restore_windows(data.get("windows") or [])
+                    restore_windows(data.get("windows") or [], data.get("physical") or [])
             except (OSError, ValueError) as exc:
                 print(f"krdp-display-mode: delayed window restore failed: {exc}", file=sys.stderr)
         try:
