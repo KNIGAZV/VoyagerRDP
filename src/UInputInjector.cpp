@@ -165,10 +165,14 @@ bool UInputInjector::createRelMouse()
         return false;
     }
 
+    // Advertise EV_KEY/BTN_LEFT and REL_X/REL_Y alongside wheel axes so udev/libinput
+    // classify this device as ID_INPUT_MOUSE instead of falling back to ID_INPUT_KEY.
     bool ok = (::ioctl(fd, UI_SET_EVBIT, EV_REL) >= 0)
-        && (::ioctl(fd, UI_SET_EVBIT, EV_SYN) >= 0);
+        && (::ioctl(fd, UI_SET_EVBIT, EV_KEY) >= 0)
+        && (::ioctl(fd, UI_SET_EVBIT, EV_SYN) >= 0)
+        && (::ioctl(fd, UI_SET_KEYBIT, BTN_LEFT) >= 0);
 
-    for (int rel : {REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES}) {
+    for (int rel : {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES}) {
         ok = ok && (::ioctl(fd, UI_SET_RELBIT, rel) >= 0);
     }
 
