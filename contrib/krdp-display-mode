@@ -540,7 +540,7 @@ def save_state() -> None:
     if RESTORE_PENDING.exists() and not ACTIVE_FLAG.exists() and not virtual_enabled:
         try:
             age_s = time.time() - RESTORE_PENDING.stat().st_mtime
-            if age_s > 15.0:
+            if age_s > 20.0:
                 RESTORE_PENDING.unlink()
                 print(f"CLEARED_STALE_RESTORE_PENDING age={age_s:.0f}s")
         except OSError:
@@ -932,6 +932,11 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
         sys.exit(2)
     if restored_names:
         time.sleep(0.25)
+    if wins or panels:
+        try:
+            RESTORE_PENDING.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            pass
     try:
         ACTIVE_FLAG.unlink()
     except FileNotFoundError:
