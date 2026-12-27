@@ -5,6 +5,7 @@
 #include "Cursor.h"
 
 #include <algorithm>
+#include <QByteArray>
 #include <QHash>
 
 #include <freerdp/freerdp.h>
@@ -14,14 +15,38 @@
 
 using namespace KRdp;
 
-static QByteArray createXorMask(const QImage &image)
+static bool shouldSendPremultipliedCursor(const rdpSettings *settings)
 {
-    auto converted = image.convertToFormat(QImage::Format_ARGB32);
+    const QByteArray env = qgetenv("KRDP_CURSOR_PREMULTIPLIED").trimmed().toLower();
+    if (env == "1" || env == "true" || env == "yes" || env == "on") {
+        return true;
+    }
+    if (env == "0" || env == "false" || env == "no" || env == "off") {
+        return false;
+    }
+    if (!settings) {
+        return false;
+    }
+    // Remmina (GTK3) wraps the decoded PIXEL_FORMAT_BGRA32 pointer buffer straight
+    // into CAIRO_FORMAT_ARGB32 and calls gdk_pixbuf_get_from_surface(), which divides
+    // RGB by alpha again. Sending premultiplied BGRA avoids harsh white/jagged halos
+    // on anti-aliased cursor borders. Remmina reports UNIX + UNSPECIFIED OS minor type.
+    const auto osMajor = freerdp_settings_get_uint32(settings, FreeRDP_OsMajorType);
+    const auto osMinor = freerdp_settings_get_uint32(settings, FreeRDP_OsMinorType);
+    return osMajor == OSMAJORTYPE_UNIX && osMinor == OSMINORTYPE_UNSPECIFIED;
+}
+
+static QByteArray createXorMask(const QImage &image, bool premultiplied)
+{
+    // On little-endian systems both ARGB32 and ARGB32_Premultiplied store bytes
+    // in BGRA order, which matches what FreeRDP/MS-RDPBCGR expects for 32-bpp
+    // pointer XOR masks (no rgbSwap — see KDE Bug #524148).
+    const auto format = premultiplied ? QImage::Format_ARGB32_Premultiplied : QImage::Format_ARGB32;
+    auto converted = image.convertToFormat(format);
     if (converted.isNull()) {
         return {};
     }
     converted.mirror(false, true);
-    converted.rgbSwap();
     return QByteArray(reinterpret_cast<char *>(converted.bits()), converted.sizeInBytes());
 }
 
@@ -139,7 +164,7 @@ void Cursor::update(const Cursor::CursorUpdate &update)
         }
     }
 
-    auto xorMask = createXorMask(image);
+    auto xorMask = createXorMask(image, shouldSendPremultipliedCursor(context->settings));
     if (xorMask.isEmpty()) {
         return;
     }
