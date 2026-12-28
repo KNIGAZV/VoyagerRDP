@@ -944,6 +944,8 @@ public:
     qint64 lastMultiRawFrameMs = 0;
     qint64 lastRecoveryMs = 0;
     int recoveryStage = 0;
+    bool closing = false;
+    bool recreatingStream = false;
     std::function<void()> recreateMultiWorkspaceStream;
 
     static std::pair<QSize, qreal> computeVirtualParams(uint32_t rawW, uint32_t rawH,
@@ -1253,6 +1255,7 @@ PlasmaScreencastV1Session::PlasmaScreencastV1Session()
 
 PlasmaScreencastV1Session::~PlasmaScreencastV1Session()
 {
+    d->closing = true;
     LocalTakeoverMonitor::instance().unregisterSession(this);
     if (d->resizeDebounce) {
         d->resizeDebounce->stop();
@@ -1352,16 +1355,23 @@ void PlasmaScreencastV1Session::start()
             }
             auto *raw = rawStream();
             if (d->recoveryStage == 0 && raw) {
-                if (d->lastRecoveryMs > 0 && (nowMs - d->lastRecoveryMs) < 10000) {
+                if (d->lastRecoveryMs > 0 && (nowMs - d->lastRecoveryMs) < 5000) {
                     return;
                 }
-                d->recoveryStage = 1;
                 d->lastRecoveryMs = nowMs;
-                qCWarning(KRDP) << "KRDP_PIPEWIRE_RECOVER stage=toggle_active state=" << int(raw->state())
-                                << "sinceLastFrameMs=" << (d->lastMultiRawFrameMs > 0 ? (nowMs - d->lastMultiRawFrameMs) : -1)
-                                << "recentStart=" << recentStart << "recentWake=" << recentWake << "inputAfterFrame=" << inputAfterFrame;
-                raw->setActive(false);
-                raw->setActive(true);
+                if (raw->state() == PW_STREAM_STATE_PAUSED) {
+                    d->recoveryStage = 2;
+                    qCWarning(KRDP) << "KRDP_PIPEWIRE_RECOVER reason=starvation_paused state=" << int(raw->state())
+                                    << "sinceLastFrameMs=" << (d->lastMultiRawFrameMs > 0 ? (nowMs - d->lastMultiRawFrameMs) : -1);
+                    d->recreateMultiWorkspaceStream();
+                } else {
+                    d->recoveryStage = 1;
+                    qCWarning(KRDP) << "KRDP_PIPEWIRE_RECOVER stage=toggle_active state=" << int(raw->state())
+                                    << "sinceLastFrameMs=" << (d->lastMultiRawFrameMs > 0 ? (nowMs - d->lastMultiRawFrameMs) : -1)
+                                    << "recentStart=" << recentStart << "recentWake=" << recentWake << "inputAfterFrame=" << inputAfterFrame;
+                    raw->setActive(false);
+                    raw->setActive(true);
+                }
             } else if (d->recoveryStage == 1) {
                 if ((nowMs - d->lastRecoveryMs) < 2000) {
                     return;
@@ -1662,8 +1672,35 @@ void PlasmaScreencastV1Session::start()
                         connect(d->request, &ScreencastingStream::created, this, [this, refreshVirtualScreens](uint nodeId) {
                             refreshVirtualScreens();
                             auto *raw = rawStream();
-                            connect(raw, &PipeWireSourceStream::stateChanged, this, [](pw_stream_state st, pw_stream_state oldSt) {
+                            connect(raw, &PipeWireSourceStream::stateChanged, this, [this](pw_stream_state st, pw_stream_state oldSt) {
                                 qCInfo(KRDP) << "Multi-virtual PipeWire stream state:" << int(oldSt) << "->" << int(st);
+                                // KWin/PipeWire occasionally drops a live workspace stream from STREAMING(3) -> PAUSED(2)
+                                // on startup or un-minimize while locked; setActive(true) does not revive it.
+                                if (oldSt == PW_STREAM_STATE_STREAMING && st == PW_STREAM_STATE_PAUSED
+                                    && !d->closing && !d->recreatingStream && streamingEnabled()
+                                    && d->request && d->recreateMultiWorkspaceStream) {
+                                    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                                    if (d->lastRecoveryMs > 0 && (nowMs - d->lastRecoveryMs) < 5000) {
+                                        return;
+                                    }
+                                    QTimer::singleShot(250, this, [this]() {
+                                        if (d->closing || d->recreatingStream || !streamingEnabled() || !d->request || !d->recreateMultiWorkspaceStream) {
+                                            return;
+                                        }
+                                        auto *cur = rawStream();
+                                        if (!cur || cur->state() == PW_STREAM_STATE_STREAMING) {
+                                            return;
+                                        }
+                                        const qint64 t = QDateTime::currentMSecsSinceEpoch();
+                                        if (d->lastRecoveryMs > 0 && (t - d->lastRecoveryMs) < 5000) {
+                                            return;
+                                        }
+                                        d->lastRecoveryMs = t;
+                                        d->recoveryStage = 2;
+                                        qCWarning(KRDP) << "KRDP_PIPEWIRE_RECOVER reason=paused_transition state=" << int(cur->state());
+                                        d->recreateMultiWorkspaceStream();
+                                    });
+                                }
                             });
                             connect(raw, &PipeWireSourceStream::stopStreaming, this, []() {
                                 qCWarning(KRDP) << "Multi-virtual PipeWire stream stopStreaming";
@@ -1728,6 +1765,10 @@ void PlasmaScreencastV1Session::start()
                     };
 
                     d->recreateMultiWorkspaceStream = [this, beginWorkspaceStream]() {
+                        if (d->closing || d->recreatingStream) {
+                            return;
+                        }
+                        d->recreatingStream = true;
                         if (d->request) {
                             QPointer<ScreencastingStream> oldReq = d->request;
                             d->request = nullptr;
@@ -1735,6 +1776,7 @@ void PlasmaScreencastV1Session::start()
                         }
                         resetRawStream();
                         beginWorkspaceStream();
+                        d->recreatingStream = false;
                     };
 
                     auto startMultiCapture = [this, specJson, beginWorkspaceStream]() {
