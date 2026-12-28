@@ -1198,6 +1198,11 @@ bool RdpConnection::onRefreshRect(uint8_t count, const RECTANGLE_16 * /*areas*/)
         return true;
     }
     qCInfo(KRDP) << "RefreshRect count=" << count;
+    if (!d->videoStream->enabled()) {
+        // SuppressOutput(1) calls setEnabled(true) -> requestRefresh() once; avoid double ResetGraphics.
+        qCInfo(KRDP) << "RefreshRect deferred while output suppressed";
+        return true;
+    }
     d->videoStream->requestRefresh();
     return true;
 }

@@ -1619,6 +1619,14 @@ void PlasmaScreencastV1Session::start()
                                 }
                                 auto captured = buildVideoFrameFromPipeWire(frame);
                                 if (!captured) {
+                                    if (!frame.cursor && d->loggedFirstRawFrame) {
+                                        static qint64 s_lastNullLogMs = 0;
+                                        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                                        if (nowMs - s_lastNullLogMs >= 5000) {
+                                            s_lastNullLogMs = nowMs;
+                                            qCInfo(KRDP) << "Multi-virtual PipeWire frame skipped: hasData=" << bool(frame.dataFrame);
+                                        }
+                                    }
                                     return;
                                 }
                                 VideoFrame out = std::move(*captured);
@@ -1627,6 +1635,12 @@ void PlasmaScreencastV1Session::start()
                                     refreshVirtualScreens();
                                 }
                                 if (d->screens.size() != d->multiVirtualNames.size()) {
+                                    static qint64 s_lastMismatchLogMs = 0;
+                                    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                                    if (nowMs - s_lastMismatchLogMs >= 5000) {
+                                        s_lastMismatchLogMs = nowMs;
+                                        qCWarning(KRDP) << "Multi-virtual screen mismatch:" << d->screens.size() << "vs" << d->multiVirtualNames.size();
+                                    }
                                     return;
                                 }
                                 if (!d->loggedFirstRawFrame) {

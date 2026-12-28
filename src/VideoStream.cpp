@@ -419,6 +419,7 @@ const QImage *VideoStream::Private::composeFrame(VideoFrame &frame, double &comp
     const auto displays = clientDisplays(session->rdpPeerContext()->settings);
     DesktopMap map = DesktopMap::make(frame.screens, displays.rects, displays.primary);
     if (map.target.isEmpty()) {
+        qCWarning(KRDP) << "composeFrame: map.target is empty; screens=" << frame.screens << "clientRects=" << displays.rects;
         pendingReset = true;
         return nullptr;
     }
@@ -427,6 +428,7 @@ const QImage *VideoStream::Private::composeFrame(VideoFrame &frame, double &comp
     const QImage &image = map.renderInto(frame.raw, renderCache);
     const auto tCompose1 = clk::steady_clock::now();
     if (image.isNull()) {
+        qCWarning(KRDP) << "composeFrame: renderInto returned null image; raw=" << frame.raw.size() << frame.raw.format();
         pendingReset = true;
         return nullptr;
     }
@@ -789,6 +791,9 @@ void VideoStream::Private::encodeSplitH264Frame(VideoStream &owner, VideoFrame &
 
     if (reset || frame.size != surface.size || !splitActive) {
         if (!packet0->keyFrame || !packet1->keyFrame || !owner.performReset(frame)) {
+            qCWarning(KRDP) << "Split H264 reset deferred:"
+                            << "kf0=" << packet0->keyFrame << "kf1=" << packet1->keyFrame
+                            << "size=" << frame.size << "surf=" << surface.size << "splitActive=" << splitActive;
             pendingReset = true;
             return;
         }
@@ -986,10 +991,20 @@ bool VideoStream::initialize()
             VideoFrame nextFrame;
             {
                 std::unique_lock lock(d->frameQueueMutex);
-                if (!d->frameReady.wait(lock, token, [this] {
+                if (!d->frameReady.wait_for(lock, token, std::chrono::seconds(5), [this] {
                         return d->capsConfirmed && !d->frameQueue.isEmpty();
                     })) {
-                    break;
+                    if (token.stop_requested()) {
+                        break;
+                    }
+                    if (d->enabled && d->capsConfirmed && d->session->state() == RdpConnection::State::Streaming) {
+                        qCInfo(KRDP) << "KRDP_FRAME_STARVATION raw_pending=" << d->statsRawFrames.load()
+                                     << "queue=" << d->frameQueue.size()
+                                     << "hasLastRaw=" << !d->lastRawFrame.raw.isNull()
+                                     << "pending=" << d->frameDelay.load()
+                                     << "pendingReset=" << d->pendingReset.load();
+                    }
+                    continue;
                 }
                 // Non-stalling backpressure: keep pipeline full over 80ms mobile RTT without 450ms freezes.
                 // When Android sets SUSPEND_FRAME_ACKNOWLEDGEMENT, never block waiting for suppressed ACKs.
