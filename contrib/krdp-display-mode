@@ -965,18 +965,24 @@ def restore(only_if_needed: bool = False, lock_first: bool = False) -> None:
 
 def restore_wins_delayed() -> None:
     """Second window-restore pass after the virtual output is gone."""
-    # Wait up to 4.5 s for KWin to finish tearing down Virtual-KRDP-* outputs before
-    # final geometry/panel restore; otherwise windows get clamped to the virtual size.
-    deadline = time.monotonic() + 4.5
-    time.sleep(0.8)
+    # Wait up to 3.0 s for KWin to finish tearing down Virtual-KRDP-* outputs before
+    # final geometry/panel restore; abort immediately if a new session started.
+    deadline = time.monotonic() + 3.0
+    time.sleep(0.4)
     while time.monotonic() < deadline:
+        if ACTIVE_FLAG.exists():
+            return
         outs = parse_kscreen()
         if not any((not is_physical(o["name"])) and o["enabled"] for o in outs):
             break
-        time.sleep(0.25)
-    time.sleep(0.4)
+        time.sleep(0.2)
+    if ACTIVE_FLAG.exists():
+        return
     with _FileLock(LOCK_FILE):
         if ACTIVE_FLAG.exists():
+            return
+        outs_now = parse_kscreen()
+        if any(is_krdp_virtual(o["name"]) and o["enabled"] for o in outs_now):
             return
         if STATE_FILE.exists():
             try:

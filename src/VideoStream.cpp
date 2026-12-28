@@ -416,8 +416,6 @@ public:
 
 const QImage *VideoStream::Private::composeFrame(VideoFrame &frame, double &composeMs)
 {
-    lastRawFrame = {}; // Do not pin a 29 MB PipeWire buffer forever
-
     const auto displays = clientDisplays(session->rdpPeerContext()->settings);
     DesktopMap map = DesktopMap::make(frame.screens, displays.rects, displays.primary);
     if (map.target.isEmpty()) {
@@ -772,6 +770,11 @@ void VideoStream::Private::encodeSplitH264Frame(VideoStream &owner, VideoFrame &
     const auto tEnc1 = clk::steady_clock::now();
 
     if (!packet0 || packet0->annexB.isEmpty() || !packet1 || packet1->annexB.isEmpty()) {
+        qCWarning(KRDP) << "Split H264 encoder returned empty packet:"
+                        << "p0=" << (packet0 ? packet0->annexB.size() : -1)
+                        << "p1=" << (packet1 ? packet1->annexB.size() : -1)
+                        << "err0=" << splitEncoders[0].error()
+                        << "err1=" << splitEncoders[1].error();
         pendingReset = true;
         splitRects.clear();
         return;
