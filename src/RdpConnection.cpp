@@ -169,7 +169,7 @@ static bool envFlagEnabled(const char *name)
     return raw == "1" || raw == "true" || raw == "yes" || raw == "on";
 }
 
-static bool ensureScreenLockedForTlsLogin(RdpConnection *conn, const std::atomic<bool> &forceClose, std::stop_token stopToken)
+static bool ensureScreenLockedForTlsLogin(RdpConnection *conn, const std::atomic<bool> &forceClose, std::stop_token stopToken, bool allowLockAction = true)
 {
     struct LockCheckState {
         std::mutex mutex;
@@ -184,7 +184,7 @@ static bool ensureScreenLockedForTlsLogin(RdpConnection *conn, const std::atomic
 
     QMetaObject::invokeMethod(
         conn,
-        [state, connPtr]() {
+        [state, connPtr, allowLockAction]() {
             auto finish = [state](bool isLocked) {
                 std::lock_guard lock(state->mutex);
                 if (!state->done) {
@@ -217,6 +217,10 @@ static bool ensureScreenLockedForTlsLogin(RdpConnection *conn, const std::atomic
             QDBusReply<bool> active = ss->call(QStringLiteral("GetActive"));
             if (active.isValid() && active.value()) {
                 finish(true);
+                return;
+            }
+            if (!allowLockAction) {
+                finish(false);
                 return;
             }
             {
@@ -1060,11 +1064,23 @@ bool RdpConnection::onPostConnect()
         qCInfo(KRDP) << "NLA authentication succeeded for user" << username;
         authenticated = true;
     } else if ((selectedProto & 0x00000002u) == 0 && (selectedProto & 0x00000001u) != 0 && envFlagEnabled("KRDP_TLS_LOCKSCREEN_AUTH")) {
-        if (d->server && d->server->hasActiveSession(this)) {
-            qCWarning(KRDP) << "TLS lockscreen auth: active authenticated session exists — rejecting connection without locking or kicking";
-            return false;
-        }
-        if (ensureScreenLockedForTlsLogin(this, d->forceClose, d->stopToken)) {
+        const bool hasOtherActive = d->server && d->server->hasActiveSession(this);
+        if (hasOtherActive) {
+            if (!envFlagEnabled("KRDP_SINGLE_CLIENT_VIRTUAL")) {
+                qCWarning(KRDP) << "TLS lockscreen auth: active authenticated session exists — rejecting connection without locking or kicking";
+                return false;
+            }
+            // In single-client virtual mode, allow replacing a stale/abandoned session ONLY when
+            // KDE's screen is already locked (never locks or kicks an actively unlocked session,
+            // and still hands login off to KDE lock screen).
+            if (!ensureScreenLockedForTlsLogin(this, d->forceClose, d->stopToken, false)) {
+                qCWarning(KRDP) << "TLS lockscreen auth: active unlocked session exists — rejecting connection without locking or kicking";
+                return false;
+            }
+            qCInfo(KRDP) << "TLS lockscreen auth: existing session is locked, allowing takeover to KDE lock screen";
+            authenticated = true;
+            usedTlsLockscreenAuth = true;
+        } else if (ensureScreenLockedForTlsLogin(this, d->forceClose, d->stopToken, true)) {
             qCInfo(KRDP) << "TLS lockscreen auth: screen is locked, handing off login to KDE lock screen";
             authenticated = true;
             usedTlsLockscreenAuth = true;
