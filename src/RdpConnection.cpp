@@ -1181,9 +1181,14 @@ bool RdpConnection::onSuppressOutput(uint8_t allow)
     qCInfo(KRDP) << "SuppressOutput allow=" << allow;
     const bool enable = (allow != 0);
     if (enable) {
-        d->videoStream->requestRefresh();
+        if (d->videoStream->enabled()) {
+            d->videoStream->requestRefresh();
+        } else {
+            d->videoStream->setEnabled(true); // calls requestRefresh() once
+        }
+    } else {
+        d->videoStream->setEnabled(false);
     }
-    d->videoStream->setEnabled(enable);
     return true;
 }
 
