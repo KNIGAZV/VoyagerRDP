@@ -316,6 +316,7 @@ public:
     DesktopMap mapping;
     DesktopMap::RenderCache renderCache;
     VideoFrame lastRawFrame;
+    clk::steady_clock::time_point lastRawSnapshotAt{};
     DesktopEncoder encoder;
     QSize encoderSize;
     bool encoderRgba = false;
@@ -991,7 +992,7 @@ bool VideoStream::initialize()
             VideoFrame nextFrame;
             {
                 std::unique_lock lock(d->frameQueueMutex);
-                if (!d->frameReady.wait_for(lock, token, std::chrono::seconds(5), [this] {
+                if (!d->frameReady.wait_for(lock, token, std::chrono::milliseconds(2500), [this] {
                         return d->capsConfirmed && !d->frameQueue.isEmpty();
                     })) {
                     if (token.stop_requested()) {
@@ -1003,6 +1004,8 @@ bool VideoStream::initialize()
                                      << "hasLastRaw=" << !d->lastRawFrame.raw.isNull()
                                      << "pending=" << d->frameDelay.load()
                                      << "pendingReset=" << d->pendingReset.load();
+                        lock.unlock();
+                        QMetaObject::invokeMethod(this, [this]() { Q_EMIT frameStarvation(); }, Qt::QueuedConnection);
                     }
                     continue;
                 }
@@ -1050,6 +1053,23 @@ bool VideoStream::initialize()
                 }
             }
             sendFrame(nextFrame);
+            if (!nextFrame.raw.isNull()) {
+                const auto nowSnap = clk::steady_clock::now();
+                bool needSnap = (d->lastRawSnapshotAt.time_since_epoch().count() == 0)
+                             || (clk::duration_cast<clk::milliseconds>(nowSnap - d->lastRawSnapshotAt).count() >= 250);
+                if (!needSnap) {
+                    std::lock_guard lock(d->frameQueueMutex);
+                    needSnap = d->lastRawFrame.raw.isNull() || d->lastRawFrame.raw.size() != nextFrame.raw.size();
+                }
+                if (needSnap) {
+                    VideoFrame snap = nextFrame;
+                    snap.raw = nextFrame.raw.copy(); // detach from PipeWire pw_buffer before returning lease
+                    snap.rawOwner.reset();
+                    d->lastRawSnapshotAt = nowSnap;
+                    std::lock_guard lock(d->frameQueueMutex);
+                    d->lastRawFrame = std::move(snap);
+                }
+            }
         }
     });
 
@@ -1100,7 +1120,6 @@ void VideoStream::queueFrame(const KRdp::VideoFrame &frame)
     // Discard only unencoded snapshots. Encoded P-frames depend on prior frames.
     if (!frame.raw.isNull()) {
         d->frameQueue.clear();
-        d->lastRawFrame = frame;
     }
     d->frameQueue.append(frame);
     d->frameReady.notify_one();

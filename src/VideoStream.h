@@ -81,6 +81,7 @@ public:
 
     uint32_t requestedFrameRate() const;
     Q_SIGNAL void requestedFrameRateChanged();
+    Q_SIGNAL void frameStarvation();
 
 private:
     friend BOOL gfxChannelIdAssigned(RdpgfxServerContext *, uint32_t);

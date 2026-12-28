@@ -938,6 +938,13 @@ public:
     QSize pendingResizePhys;
     uint32_t pendingDesktopScale = 0;
     uint32_t pendingDeviceScale = 0;
+    qint64 sessionStartMs = 0;
+    qint64 lastEnabledAtMs = 0;
+    qint64 lastRemoteAnyInputMs = 0;
+    qint64 lastMultiRawFrameMs = 0;
+    qint64 lastRecoveryMs = 0;
+    int recoveryStage = 0;
+    std::function<void()> recreateMultiWorkspaceStream;
 
     static std::pair<QSize, qreal> computeVirtualParams(uint32_t rawW, uint32_t rawH,
                                                         uint32_t desktopScale, uint32_t deviceScale,
@@ -1325,6 +1332,51 @@ void PlasmaScreencastV1Session::start()
     auto *vs = qobject_cast<VideoStream *>(primaryRequester());
     d->videoStream = vs;
     d->rdpConn = vs ? vs->connection() : nullptr;
+    d->sessionStartMs = QDateTime::currentMSecsSinceEpoch();
+    if (d->videoStream) {
+        connect(d->videoStream, &VideoStream::enabledChanged, this, [this]() {
+            if (d->videoStream && d->videoStream->enabled()) {
+                d->lastEnabledAtMs = QDateTime::currentMSecsSinceEpoch();
+            }
+        });
+        connect(d->videoStream, &VideoStream::frameStarvation, this, [this]() {
+            if (!streamingEnabled() || !d->request || d->multiVirtualNames.isEmpty() || !d->recreateMultiWorkspaceStream) {
+                return;
+            }
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            const bool recentStart = (nowMs - d->sessionStartMs) < 25000;
+            const bool recentWake = (d->lastEnabledAtMs > 0) && ((nowMs - d->lastEnabledAtMs) < 20000);
+            const bool inputAfterFrame = (d->lastRemoteAnyInputMs > d->lastMultiRawFrameMs) && ((nowMs - d->lastRemoteAnyInputMs) < 15000);
+            if (!recentStart && !recentWake && !inputAfterFrame) {
+                return;
+            }
+            auto *raw = rawStream();
+            if (d->recoveryStage == 0 && raw) {
+                if (d->lastRecoveryMs > 0 && (nowMs - d->lastRecoveryMs) < 10000) {
+                    return;
+                }
+                d->recoveryStage = 1;
+                d->lastRecoveryMs = nowMs;
+                qCWarning(KRDP) << "KRDP_PIPEWIRE_RECOVER stage=toggle_active state=" << int(raw->state())
+                                << "sinceLastFrameMs=" << (d->lastMultiRawFrameMs > 0 ? (nowMs - d->lastMultiRawFrameMs) : -1)
+                                << "recentStart=" << recentStart << "recentWake=" << recentWake << "inputAfterFrame=" << inputAfterFrame;
+                raw->setActive(false);
+                raw->setActive(true);
+            } else if (d->recoveryStage == 1) {
+                if ((nowMs - d->lastRecoveryMs) < 2000) {
+                    return;
+                }
+                d->recoveryStage = 2;
+                d->lastRecoveryMs = nowMs;
+                qCWarning(KRDP) << "KRDP_PIPEWIRE_RECOVER stage=recreate_workspace_stream"
+                                << "state=" << (raw ? int(raw->state()) : -1)
+                                << "sinceLastFrameMs=" << (d->lastMultiRawFrameMs > 0 ? (nowMs - d->lastMultiRawFrameMs) : -1);
+                d->recreateMultiWorkspaceStream();
+            } else if ((nowMs - d->lastRecoveryMs) >= 10000) {
+                d->recoveryStage = 0;
+            }
+        });
+    }
     if (d->rdpConn) {
         LocalTakeoverMonitor::instance().registerSession(this, d->rdpConn, &d->kickedByLocalUnlock);
         connect(d->rdpConn, &RdpConnection::replacedByNewConnection, this, [this]() {
@@ -1610,6 +1662,12 @@ void PlasmaScreencastV1Session::start()
                         connect(d->request, &ScreencastingStream::created, this, [this, refreshVirtualScreens](uint nodeId) {
                             refreshVirtualScreens();
                             auto *raw = rawStream();
+                            connect(raw, &PipeWireSourceStream::stateChanged, this, [](pw_stream_state st, pw_stream_state oldSt) {
+                                qCInfo(KRDP) << "Multi-virtual PipeWire stream state:" << int(oldSt) << "->" << int(st);
+                            });
+                            connect(raw, &PipeWireSourceStream::stopStreaming, this, []() {
+                                qCWarning(KRDP) << "Multi-virtual PipeWire stream stopStreaming";
+                            });
                             connect(raw, &PipeWireSourceStream::frameReceived, this, [this, refreshVirtualScreens](const PipeWireFrame &frame) {
                                 if (frame.cursor) {
                                     Q_EMIT cursorUpdate(*frame.cursor);
@@ -1649,6 +1707,11 @@ void PlasmaScreencastV1Session::start()
                                     qCInfo(KRDP) << "Live Multi-Virtual PipeWire frame" << out.raw.size() << out.raw.format()
                                                  << "workspace" << d->workspace << "screens" << d->screens;
                                 }
+                                d->lastMultiRawFrameMs = QDateTime::currentMSecsSinceEpoch();
+                                if (d->recoveryStage != 0) {
+                                    qCInfo(KRDP) << "KRDP_PIPEWIRE_RECOVERED from stage=" << d->recoveryStage;
+                                    d->recoveryStage = 0;
+                                }
                                 out.size = out.raw.size();
                                 out.screens = d->screens;
                                 out.refreshRate = maxRefreshRateForOutputs(d->workspace, true);
@@ -1662,6 +1725,16 @@ void PlasmaScreencastV1Session::start()
                             }
                             setStarted(true);
                         });
+                    };
+
+                    d->recreateMultiWorkspaceStream = [this, beginWorkspaceStream]() {
+                        if (d->request) {
+                            QPointer<ScreencastingStream> oldReq = d->request;
+                            d->request = nullptr;
+                            delete oldReq.data();
+                        }
+                        resetRawStream();
+                        beginWorkspaceStream();
                     };
 
                     auto startMultiCapture = [this, specJson, beginWorkspaceStream]() {
@@ -1890,6 +1963,7 @@ void PlasmaScreencastV1Session::sendEvent(const std::shared_ptr<QEvent> &event)
     if (!streamingEnabled()) {
         return;
     }
+    d->lastRemoteAnyInputMs = QDateTime::currentMSecsSinceEpoch();
 
     const auto movePointer = [this](QPointF pos) {
         if (size().isEmpty() || logicalSize().isEmpty()) return;
