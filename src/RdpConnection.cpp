@@ -606,9 +606,18 @@ RdpConnection::~RdpConnection()
     if (d->audioStream) {
         d->audioStream->close();
     }
+    if (d->clipboard) {
+        d->clipboard->close();
+    }
+    if (d->videoStream) {
+        d->videoStream->close();
+    }
     if (d->peer) {
         // Clear socketFd before freerdp_peer_free closes the OS file descriptor.
         d->socketFd.exchange(-1);
+        if (d->peer->context) {
+            freerdp_peer_context_free(d->peer);
+        }
         freerdp_peer_free(d->peer);
         d->peer = nullptr;
     }
