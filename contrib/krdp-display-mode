@@ -151,14 +151,17 @@ def parse_kscreen() -> list[dict]:
                 cur["priority"] = parts[1]
         elif line.startswith("Modes:"):
             # Active mode has '*' right after it, e.g. 29:1920x1080@300.00*
+            modes_list = []
             for tok in line.split():
-                if "*" in tok and ":" in tok and "x" in tok and "@" in tok:
+                if ":" in tok and "x" in tok and "@" in tok:
                     mode_val = tok.split(":", 1)[1].replace("*", "").replace("!", "")
-                    # Trim trailing .00 for kscreen-doctor mode syntax
                     if mode_val.endswith(".00"):
                         mode_val = mode_val[:-3]
-                    cur["mode"] = mode_val
-                    break
+                    modes_list.append(mode_val)
+                    if "*" in tok:
+                        cur["mode"] = mode_val
+            if modes_list:
+                cur["modes"] = modes_list
         elif line.startswith("Geometry:"):
             parts = line.split()
             if len(parts) >= 2:
@@ -718,7 +721,95 @@ def _apply_enable_outputs(entries: list[dict]) -> tuple[list[str], list[str], st
     _, after_outs = wait_physical_enabled(restored_names, timeout_s=wait_budget) if wait_budget > 0 else (False, [])
     after_by_name = {o["name"]: o for o in (after_outs or parse_kscreen())}
     failed = [n for n in restored_names if not after_by_name.get(n, {}).get("enabled")]
-    return restored_names, failed, out_txt
+    # Stepwise fallback for NVIDIA/VRAM pressure (e.g. dual outputs where 300Hz + HiDPI fail atomically):
+    # 1) enable each output individually at a safe ~60Hz mode first,
+    # 2) apply scale/position/priority/rotation,
+    # 3) try promoting each output to its saved target mode (keeping safe mode if rejected).
+    cur_by_name = {o["name"]: o for o in parse_kscreen()}
+    def _pick_safe_mode(entry: dict) -> str:
+        cur_info = cur_by_name.get(entry["name"], {})
+        avail = cur_info.get("modes") or []
+        target = str(entry.get("mode") or "")
+        target_res = target.split("@", 1)[0] if "@" in target else ""
+        if target_res:
+            for cand in (f"{target_res}@60", f"{target_res}@59.94", f"{target_res}@59.95"):
+                if cand in avail:
+                    return cand
+        for m in avail:
+            if "@60" in m or "@59.94" in m or "@59.95" in m:
+                return m
+        return ""
+
+    still_failed = []
+    for p in entries:
+        name = p["name"]
+        safe_mode = _pick_safe_mode(p)
+        step_cmds = []
+        if safe_mode:
+            step_cmds.append(["kscreen-doctor", f"output.{name}.enable", f"output.{name}.mode.{safe_mode}"])
+        step_cmds.append(["kscreen-doctor", f"output.{name}.enable"])
+        enabled_one = False
+        for scmd in step_cmds:
+            try:
+                r = subprocess.run(scmd, env=_env(), capture_output=True, text=True, timeout=8.0)
+                stxt = (r.stdout or "") + (r.stderr or "")
+                out_txt = stxt
+                if r.returncode == 0 and "applying config failed" not in stxt.lower():
+                    ok_one, _ = wait_physical_enabled([name], timeout_s=2.5)
+                    if ok_one:
+                        enabled_one = True
+                        break
+            except subprocess.TimeoutExpired:
+                out_txt = "kscreen-doctor timed out during stepwise enable"
+        if not enabled_one:
+            still_failed.append(name)
+
+    if still_failed:
+        return restored_names, still_failed, out_txt
+
+    # Step 2: apply layout (scale, position, priority, rotation, dimming)
+    geom_args = ["kscreen-doctor"]
+    for p in entries:
+        name = p["name"]
+        if p.get("scale"):
+            geom_args.append(f"output.{name}.scale.{p["scale"]}")
+        if p.get("pos"):
+            geom_args.append(f"output.{name}.position.{p["pos"]}")
+        if p.get("priority"):
+            geom_args.append(f"output.{name}.priority.{p["priority"]}")
+        if p.get("rotation") and p["rotation"] != "none":
+            geom_args.append(f"output.{name}.rotation.{p["rotation"]}")
+        if "dimming" in p and str(p["dimming"]) != "100":
+            geom_args.append(f"output.{name}.dimming.100")
+    if len(geom_args) > 1:
+        try:
+            r = subprocess.run(geom_args, env=_env(), capture_output=True, text=True, timeout=8.0)
+            gtxt = (r.stdout or "") + (r.stderr or "")
+            if r.returncode != 0 or "applying config failed" in gtxt.lower():
+                print(f"krdp-display-mode: stepwise geometry warning: {gtxt.strip()}", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print("krdp-display-mode: stepwise geometry timed out", file=sys.stderr)
+
+    # Step 3: promote each output to its saved target mode (best-effort)
+    for p in entries:
+        name = p["name"]
+        target_mode = p.get("mode")
+        if not target_mode:
+            continue
+        try:
+            r = subprocess.run(
+                ["kscreen-doctor", f"output.{name}.mode.{target_mode}"],
+                env=_env(), capture_output=True, text=True, timeout=8.0,
+            )
+            mtxt = (r.stdout or "") + (r.stderr or "")
+            if r.returncode != 0 or "applying config failed" in mtxt.lower():
+                print(f"krdp-display-mode: keeping safe mode on {name} (target {target_mode} rejected): {mtxt.strip()}", file=sys.stderr)
+        except subprocess.TimeoutExpired:
+            print(f"krdp-display-mode: mode promote timed out on {name}", file=sys.stderr)
+
+    after_by_name = {o["name"]: o for o in parse_kscreen()}
+    final_failed = [n for n in restored_names if not after_by_name.get(n, {}).get("enabled")]
+    return restored_names, final_failed, out_txt
 
 def wake_lock() -> None:
     """Lock the session if needed and re-enable physical outputs."""

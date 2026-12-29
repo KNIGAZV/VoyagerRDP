@@ -51,6 +51,16 @@ std::atomic<int> s_liveSoloSessions{0};
 std::atomic<int> s_virtualSeq{0};
 std::atomic<qint64> s_lastLocalUnlockMs{0};
 
+qint64 localTakeoverCooldownMs()
+{
+    bool ok = false;
+    const int secs = qEnvironmentVariableIntValue("KRDP_LOCAL_TAKEOVER_COOLDOWN_S", &ok);
+    if (ok && secs >= 0 && secs <= 600) {
+        return qint64(secs) * 1000;
+    }
+    return 30000;
+}
+
 bool singleClientVirtualEnabled()
 {
     const QByteArray raw = qgetenv("KRDP_SINGLE_CLIENT_VIRTUAL").trimmed().toLower();
@@ -1336,6 +1346,21 @@ void PlasmaScreencastV1Session::start()
     d->videoStream = vs;
     d->rdpConn = vs ? vs->connection() : nullptr;
     d->sessionStartMs = QDateTime::currentMSecsSinceEpoch();
+    if (LocalTakeoverMonitor::enabled()) {
+        const qint64 lastUnlock = s_lastLocalUnlockMs.load();
+        const qint64 cooldownMs = localTakeoverCooldownMs();
+        const qint64 ageMs = lastUnlock > 0 ? (d->sessionStartMs - lastUnlock) : -1;
+        if (lastUnlock > 0 && cooldownMs > 0 && ageMs >= 0 && ageMs < cooldownMs) {
+            qCInfo(KRDP) << "LocalTakeoverMonitor: rejecting reconnect during post-unlock cooldown (ageMs="
+                         << ageMs << "cooldownMs=" << cooldownMs << ")";
+            if (d->rdpConn) {
+                d->rdpConn->close(RdpConnection::CloseReason::LocalTakeover);
+            } else {
+                Q_EMIT error();
+            }
+            return;
+        }
+    }
     if (d->videoStream) {
         connect(d->videoStream, &VideoStream::enabledChanged, this, [this]() {
             if (d->videoStream && d->videoStream->enabled()) {
