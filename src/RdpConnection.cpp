@@ -1083,12 +1083,24 @@ bool RdpConnection::onPostConnect()
             // KDE's screen is already locked (never locks or kicks an actively unlocked session,
             // and still hands login off to KDE lock screen).
             if (!ensureScreenLockedForTlsLogin(this, d->forceClose, d->stopToken, false)) {
-                qCWarning(KRDP) << "TLS lockscreen auth: active unlocked session exists — rejecting connection without locking or kicking";
-                return false;
+                // Active unlocked session: never kick/lock on unauthenticated TLS.
+                // Require valid PAM or configured user credentials to replace it.
+                if (password.isEmpty()) {
+                    qCWarning(KRDP) << "TLS lockscreen auth: active unlocked session exists and no password provided — rejecting connection without locking or kicking";
+                    return false;
+                }
+                if (d->server && d->server->usePAMAuthentication() && username == KUser().loginName()
+                    && pamAuthenticate(username, password, d->peer->hostname) >= 0) {
+                    qCInfo(KRDP) << "TLS lockscreen auth: PAM verified takeover over active unlocked session for user" << username;
+                    authenticated = true;
+                } else {
+                    qCInfo(KRDP) << "TLS lockscreen auth: active unlocked session exists — checking configured user credentials before takeover";
+                }
+            } else {
+                qCInfo(KRDP) << "TLS lockscreen auth: existing session is locked, allowing takeover to KDE lock screen";
+                authenticated = true;
+                usedTlsLockscreenAuth = true;
             }
-            qCInfo(KRDP) << "TLS lockscreen auth: existing session is locked, allowing takeover to KDE lock screen";
-            authenticated = true;
-            usedTlsLockscreenAuth = true;
         } else if (ensureScreenLockedForTlsLogin(this, d->forceClose, d->stopToken, true)) {
             qCInfo(KRDP) << "TLS lockscreen auth: screen is locked, handing off login to KDE lock screen";
             authenticated = true;
