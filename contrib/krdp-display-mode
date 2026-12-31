@@ -415,7 +415,27 @@ for (var i = 0; i < wins.length; i++) {
                 }
                 continue;
             }
-            if (w.maximizeMode === 3) continue;
+            if (w.maximizeMode === 3) {
+                var mfx = w.frameGeometry.x, mfy = w.frameGeometry.y;
+                var mfw = w.frameGeometry.width, mfh = w.frameGeometry.height;
+                var exactFit = (Math.abs(mfx - area.x) <= 4 &&
+                                Math.abs(mfy - area.y) <= 4 &&
+                                Math.abs(mfw - area.width) <= 4 &&
+                                Math.abs(mfh - area.height) <= 4);
+                if (exactFit) continue;
+                if (w.setMaximize) {
+                    w.setMaximize(false, false);
+                    w.setMaximize(true, true);
+                } else {
+                    w.frameGeometry = {
+                        x: Math.round(area.x),
+                        y: Math.round(area.y),
+                        width: Math.round(area.width),
+                        height: Math.round(area.height)
+                    };
+                }
+                continue;
+            }
             var fx = w.frameGeometry.x, fy = w.frameGeometry.y;
             var fw = w.frameGeometry.width, fh = w.frameGeometry.height;
             var fits = (fx >= area.x && fy >= area.y &&
@@ -477,6 +497,30 @@ def fit_windows_delayed() -> None:
             if ACTIVE_FLAG.exists():
                 fit_windows()
     else:
+        restored_panels = False
+        with _FileLock(LOCK_FILE):
+            if not ACTIVE_FLAG.exists():
+                return
+            if STATE_FILE.exists():
+                try:
+                    data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                    saved_panels = data.get("panels") if isinstance(data, dict) else None
+                    if isinstance(saved_panels, list) and saved_panels:
+                        cur_panels = capture_panels()
+                        by_id = {str(p.get("id")): p for p in cur_panels}
+                        mismatch = False
+                        for sp in saved_panels:
+                            cp = by_id.get(str(sp.get("id")))
+                            if cp and (cp.get("loc") != sp.get("loc") or int(cp.get("h", 0)) != int(sp.get("h", 0))):
+                                mismatch = True
+                                break
+                        if mismatch:
+                            restore_panels(saved_panels)
+                            restored_panels = True
+                except (OSError, ValueError) as exc:
+                    print(f"krdp-display-mode: could not restore panels for desktop client: {exc}", file=sys.stderr)
+        if restored_panels:
+            time.sleep(0.55)
         with _FileLock(LOCK_FILE):
             if ACTIVE_FLAG.exists():
                 fit_windows()
